@@ -1,0 +1,50 @@
+{
+  "signalId": 1,
+  "signalType": "UNUSUAL_TURNOVER",
+  "poolAddress": "FIXTURE-SURVIVED",
+  "detectedAt": 1767139200,
+  "detectedAtIso": "2025-12-31T00:00:00.000Z",
+  "cutoffIso": "2025-12-31T00:00:00.000Z",
+  "reproduced": true,
+  "featureAtDetection": {
+    "timestamp": 1767139200,
+    "open": 0.009368924580414507,
+    "high": 0.009672709994026583,
+    "low": 0.009282652928443989,
+    "close": 0.009649992317826943,
+    "volume": 5000,
+    "priceChangePct": 3.0000000000000098,
+    "volatilityPct": 4.163306708626925,
+    "volumeBaseline": 993.079169171064,
+    "volumeAccel": 5.034845312658772,
+    "baselineCount": 14,
+    "vlr": null,
+    "vlrBaseline": null,
+    "vlrAccel": null,
+    "completeness": 1
+  },
+  "thresholds": {
+    "volumeAccelMultiplier": 3,
+    "vlrMultiplier": 3,
+    "priceChangeCapPct": 10,
+    "minCompleteness": 0.8,
+    "baselineDays": 14
+  },
+  "matchesAtDetectionTime": [],
+  "outcomes": [
+    {
+      "windowDays": 7,
+      "label": "SURVIVED",
+      "evaluatedAt": "2026-12-10T11:55:24.788Z"
+    },
+    {
+      "windowDays": 14,
+      "label": "SURVIVED",
+      "evaluatedAt": "2026-12-10T11:55:24.788Z"
+    }
+  ],
+  "engineVersion": "atlas-engine/1.0.0",
+  "notes": [
+    "VLR was null at detection time: no liquidity snapshot existed at or before the event. See docs/METHODOLOGY.md — historical liquidity is not reconstructable from OHLCV."
+  ]
+}

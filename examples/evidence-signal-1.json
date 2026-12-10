@@ -1,0 +1,182 @@
+{
+  "signal": {
+    "id": 1,
+    "pool_id": 10,
+    "signal_type": "UNUSUAL_TURNOVER",
+    "detected_at": 1792800000,
+    "baseline_value": 204393.78975051836,
+    "observed_value": 878953.8773970879,
+    "price_change_pct": -0.025449561977012175,
+    "evidence_json": "{\"signalType\":\"UNUSUAL_TURNOVER\",\"detectedAt\":1792800000,\"poolAddress\":\"3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD\",\"feature\":{\"timestamp\":1792800000,\"open\":0.005337922938609545,\"high\":0.005980840435694276,\"low\":0.004884492936751998,\"close\":0.005336564460602999,\"volume\":878953.8773970879,\"priceChangePct\":-0.025449561977012175,\"volatilityPct\":20.538840885324987,\"volumeBaseline\":204393.78975051836,\"volumeAccel\":4.3002963958441836,\"baselineCount\":14,\"vlr\":null,\"vlrBaseline\":null,\"vlrAccel\":null,\"completeness\":1},\"thresholds\":{\"volumeAccelMultiplier\":3,\"vlrMultiplier\":3,\"priceChangeCapPct\":10,\"minCompleteness\":0.8,\"minBaselineCandles\":14},\"checks\":{\"volumeAccelPass\":true,\"vlrPass\":null,\"priceChangePass\":true,\"completenessPass\":true,\"baselinePass\":true},\"liquidityNote\":\"No liquidity snapshot existed at or before this event, so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated.\",\"interpretation\":\"Unusual turnover: daily volume was far above its 14-day baseline while the daily price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.\"}",
+    "engine_version": "atlas-engine/1.0.0",
+    "created_at": "2026-12-10T11:54:44.447Z",
+    "evidence": {
+      "signalType": "UNUSUAL_TURNOVER",
+      "detectedAt": 1792800000,
+      "poolAddress": "3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD",
+      "feature": {
+        "timestamp": 1792800000,
+        "open": 0.005337922938609545,
+        "high": 0.005980840435694276,
+        "low": 0.004884492936751998,
+        "close": 0.005336564460602999,
+        "volume": 878953.8773970879,
+        "priceChangePct": -0.025449561977012175,
+        "volatilityPct": 20.538840885324987,
+        "volumeBaseline": 204393.78975051836,
+        "volumeAccel": 4.3002963958441836,
+        "baselineCount": 14,
+        "vlr": null,
+        "vlrBaseline": null,
+        "vlrAccel": null,
+        "completeness": 1
+      },
+      "thresholds": {
+        "volumeAccelMultiplier": 3,
+        "vlrMultiplier": 3,
+        "priceChangeCapPct": 10,
+        "minCompleteness": 0.8,
+        "minBaselineCandles": 14
+      },
+      "checks": {
+        "volumeAccelPass": true,
+        "vlrPass": null,
+        "priceChangePass": true,
+        "completenessPass": true,
+        "baselinePass": true
+      },
+      "liquidityNote": "No liquidity snapshot existed at or before this event, so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated.",
+      "interpretation": "Unusual turnover: daily volume was far above its 14-day baseline while the daily price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that."
+    }
+  },
+  "pool": {
+    "id": 10,
+    "network": "solana",
+    "pool_address": "3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD",
+    "base_token_address": "J8PSdNP3QewKq2Z1JJJFDMaqF7KcaiJhR7gbr5KZpump",
+    "quote_token_address": "So11111111111111111111111111111111111111112",
+    "base_token_symbol": "TripleT",
+    "quote_token_symbol": "SOL",
+    "dex": "pumpswap",
+    "pool_created_at": "2026-02-24T08:43:46Z",
+    "first_seen_at": "2026-12-10T11:54:13.078Z",
+    "created_at": "2026-12-10T11:54:13.078Z",
+    "updated_at": "2026-12-10T11:54:13.078Z"
+  },
+  "outcomes": [
+    {
+      "id": 3,
+      "signal_id": 1,
+      "evaluation_window_days": 7,
+      "evaluated_at": "2026-12-10T11:54:47.054Z",
+      "outcome_label": "SURVIVED",
+      "observed_metrics_json": "{\"windowDays\":7,\"candlesExpected\":7,\"candlesObserved\":7,\"completeness\":1,\"meanVolumeUsd\":170406.14718764214,\"eventVolumeUsd\":878953.8773970879,\"latestLiquidityUsd\":null,\"liquidityObservations\":0,\"reason\":\"Mean daily volume $170406.15 over 7d stayed above $500; no liquidity observations exist in the window, so survival is judged on activity only.\"}",
+      "evaluation_version": "atlas-eval/1.0.0"
+    },
+    {
+      "id": 4,
+      "signal_id": 1,
+      "evaluation_window_days": 14,
+      "evaluated_at": "2026-12-10T11:54:47.055Z",
+      "outcome_label": "SURVIVED",
+      "observed_metrics_json": "{\"windowDays\":14,\"candlesExpected\":14,\"candlesObserved\":14,\"completeness\":1,\"meanVolumeUsd\":136892.99201023675,\"eventVolumeUsd\":878953.8773970879,\"latestLiquidityUsd\":null,\"liquidityObservations\":0,\"reason\":\"Mean daily volume $136892.99 over 14d stayed above $500; no liquidity observations exist in the window, so survival is judged on activity only.\"}",
+      "evaluation_version": "atlas-eval/1.0.0"
+    }
+  ],
+  "replay": {
+    "signalId": 1,
+    "signalType": "UNUSUAL_TURNOVER",
+    "poolAddress": "3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD",
+    "detectedAt": 1792800000,
+    "detectedAtIso": "2026-10-24T00:00:00.000Z",
+    "cutoffIso": "2026-10-24T00:00:00.000Z",
+    "reproduced": true,
+    "featureAtDetection": {
+      "timestamp": 1792800000,
+      "open": 0.005337922938609545,
+      "high": 0.005980840435694276,
+      "low": 0.004884492936751998,
+      "close": 0.005336564460602999,
+      "volume": 878953.8773970879,
+      "priceChangePct": -0.025449561977012175,
+      "volatilityPct": 20.538840885324987,
+      "volumeBaseline": 204393.78975051836,
+      "volumeAccel": 4.3002963958441836,
+      "baselineCount": 14,
+      "vlr": null,
+      "vlrBaseline": null,
+      "vlrAccel": null,
+      "completeness": 1
+    },
+    "thresholds": {
+      "volumeAccelMultiplier": 3,
+      "vlrMultiplier": 3,
+      "priceChangeCapPct": 10,
+      "minCompleteness": 0.8,
+      "baselineDays": 14
+    },
+    "matchesAtDetectionTime": [
+      {
+        "poolAddress": "A6KHMiFzn9AM7VKBtVP4fZNY9bCo2jP63R9dphaW1vrq",
+        "eventDate": "2026-10-17",
+        "similarity": 0.5719302572258683,
+        "distance": 0.7484649349563564,
+        "featureDiffs": {
+          "volumeAccel": -0.08202414890351974,
+          "priceChangePct": -1.2810909993790405,
+          "volatilityPct": 0.1807682684663797
+        },
+        "outcome7d": "SURVIVED",
+        "outcome14d": null,
+        "explanation": "Normalized Euclidean distance 0.748 over 3 shared feature(s) (volumeAccel, priceChangePct, volatilityPct), scaled by the candidate population std. Excluded (missing on one side, not imputed): vlrAccel. Similarity = 1/(1+distance) = 0.572."
+      },
+      {
+        "poolAddress": "A6KHMiFzn9AM7VKBtVP4fZNY9bCo2jP63R9dphaW1vrq",
+        "eventDate": "2026-07-20",
+        "similarity": 0.41816173222439434,
+        "distance": 1.3914192116063338,
+        "featureDiffs": {
+          "volumeAccel": -0.28149698661672873,
+          "priceChangePct": -0.4765015774413075,
+          "volatilityPct": -2.3456018333261976
+        },
+        "outcome7d": "SURVIVED",
+        "outcome14d": "SURVIVED",
+        "explanation": "Normalized Euclidean distance 1.391 over 3 shared feature(s) (volumeAccel, priceChangePct, volatilityPct), scaled by the candidate population std. Excluded (missing on one side, not imputed): vlrAccel. Similarity = 1/(1+distance) = 0.418."
+      },
+      {
+        "poolAddress": "A6KHMiFzn9AM7VKBtVP4fZNY9bCo2jP63R9dphaW1vrq",
+        "eventDate": "2026-10-20",
+        "similarity": 0.3285111800459207,
+        "distance": 2.0440364308460235,
+        "featureDiffs": {
+          "volumeAccel": 2.176094431221922,
+          "priceChangePct": -2.6389797608246925,
+          "volatilityPct": -0.9135938048388026
+        },
+        "outcome7d": null,
+        "outcome14d": null,
+        "explanation": "Normalized Euclidean distance 2.044 over 3 shared feature(s) (volumeAccel, priceChangePct, volatilityPct), scaled by the candidate population std. Excluded (missing on one side, not imputed): vlrAccel. Similarity = 1/(1+distance) = 0.329."
+      }
+    ],
+    "outcomes": [
+      {
+        "windowDays": 7,
+        "label": "SURVIVED",
+        "evaluatedAt": "2026-12-10T11:54:47.054Z"
+      },
+      {
+        "windowDays": 14,
+        "label": "SURVIVED",
+        "evaluatedAt": "2026-12-10T11:54:47.055Z"
+      }
+    ],
+    "engineVersion": "atlas-engine/1.0.0",
+    "notes": [
+      "Some matches show a null outcome: their evaluation window had not fully elapsed by the detection-time cutoff, so the outcome was not yet knowable then.",
+      "VLR was null at detection time: no liquidity snapshot existed at or before the event. See docs/METHODOLOGY.md — historical liquidity is not reconstructable from OHLCV."
+    ]
+  },
+  "exportedAt": "2026-12-10T11:54:54.545Z",
+  "engineVersion": "atlas-engine/1.0.0"
+}

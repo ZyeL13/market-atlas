@@ -1,0 +1,31 @@
+# Demo — Market Atlas (3 minutes)
+
+Reproducible via `npm run demo` (or `bash scripts/demo.sh`). Uses stored real data; nothing in the demo is fabricated. If a step shows a limitation, that limitation is part of the demo.
+
+## 0:00–0:30 — Concept
+
+Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COMPARE → EVALUATE → REPORT. It finds unusual turnover in Solana pools, compares it with similar past events, and reports what happened after them — with every number reproducible from the SQLite database. No LLM, no trading, no predictions.
+
+## 0:30–1:00 — Scan
+
+`atlas status` shows the stored live run (2026-12-10): 8 pools, 565 daily candles, 5 signals, 10 evaluated outcomes, 51 raw API responses preserved. The scan discovered 40 pools; 5 were filtered out (liquidity below the $1,000 minimum or unverifiable); 3 trending pools had only 2 candles each — too young for the 15-candle minimum, an honest limitation, not a hidden filter.
+
+## 1:00–1:40 — Excavate
+
+`atlas excavate 3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD` finds signal #1 (2026-10-24): daily volume $878,953.88 against a 14-day baseline of $204,393.79 — 4.30x — with a price change of −0.03%. Unusual turnover, not accumulation: the report says so explicitly.
+
+## 1:40–2:20 — Compare + evaluate
+
+`atlas compare 1` shows 4 historical matches with similarity scores and a written explanation for each (e.g. 2026-10-17, similarity 0.546; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` shows all 10 outcome windows across the 5 live signals evaluated as SURVIVED — with the caveat, stated in the methodology, that the absolute $500 survival floor is easily cleared at these volumes.
+
+## 2:20–2:45 — Replay
+
+`atlas replay 1` reproduces signal #1 using only data available on 2026-10-24. Matches and outcomes that were not yet knowable then are shown as "not yet known at detection time". The replay test suite proves a future candle cannot change a replay.
+
+## 2:45–3:00 — Field Report
+
+`atlas report 1` prints the deterministic Markdown Field Report: summary, observations, historical comparisons, what happened after, evidence, and uncertainties — with no BUY/SELL recommendation. Saved at `examples/field-report-signal-1.md`; machine-readable evidence at `examples/evidence-signal-1.json`.
+
+## Bonus — the DEAD_END path (simulated, labelled)
+
+Live data produced no DEAD_END in this run, so the demo loads a clearly-labelled **simulated** fixture into a separate database (`data/fixture.db`, via `scripts/load-fixture.mjs`) and shows signal #2: a 5.92x volume spike followed by collapsed activity → DEAD_END at both 7d and 14d. The fixture report is at `examples/fixture-field-report-signal-2.md`. Simulated data is never mixed into the live database.
