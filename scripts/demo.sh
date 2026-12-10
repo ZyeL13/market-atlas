@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Market Atlas — reproducible 3-minute demo (see DEMO.md).
+# Market Atlas — reproducible demo (see DEMO.md).
 # Part 1 uses the stored LIVE database (data/market-atlas.db, real GeckoTerminal
 # data from 2026-12-10). Part 2 uses a clearly-labelled SIMULATED fixture DB
 # (data/fixture.db) so the DEAD_END path can be shown without fabricating a live signal.
@@ -30,8 +30,21 @@ echo "=== 2:20-2:45  Replay: reproduce signal #1 from point-in-time data ==="
 $ATLAS replay 1 | head -20
 
 echo
-echo "=== 2:45-3:00  Field Report (deterministic Markdown) ==="
-$ATLAS report 1 | head -40
+echo "=== 2:45-3:00  Field Report: LLM-narrated, or deterministic fallback ==="
+echo "No LLM key is configured in this environment, so --llm falls back to the deterministic report and says so."
+echo "A live LLM-narrated report for signal #1 (gpt-6-luna, validated 0 issues) is saved at examples/llm-field-report-signal-1.md."
+$ATLAS report 1 --llm | head -12
+
+echo
+echo "=== 3:00-3:30  Web dashboard (read-only, same stored data) ==="
+(node dist/src/cli.js serve --port 3101 >/tmp/atlas-demo-serve.log 2>&1 & echo $! > /tmp/atlas-demo-serve.pid)
+trap 'kill $(cat /tmp/atlas-demo-serve.pid) 2>/dev/null || true' EXIT
+sleep 2
+curl -s http://127.0.0.1:3101/api/overview | head -c 300; echo
+curl -s http://127.0.0.1:3101/api/signals/1 | head -c 300; echo
+curl -s -o /dev/null -w "dashboard index HTTP:%{http_code} (open http://127.0.0.1:3101/ in a browser)\n" http://127.0.0.1:3101/
+kill $(cat /tmp/atlas-demo-serve.pid) 2>/dev/null || true
+trap - EXIT
 
 echo
 echo "=== Bonus: SIMULATED fixture (labelled, separate DB) — DEAD_END path ==="

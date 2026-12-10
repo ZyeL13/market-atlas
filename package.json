@@ -2,7 +2,7 @@
   "bin": {
     "atlas": "./dist/src/cli.js"
   },
-  "description": "Market Atlas \u2014 deterministic crypto market intelligence for Solana token pools (GeckoTerminal data, SQLite, TypeScript). CLI-first MVP core: discover, excavate, compare, evaluate, report. No LLM, no trading, no predictions.",
+  "description": "Market Atlas — deterministic crypto market intelligence for Solana token pools (GeckoTerminal data, SQLite, TypeScript). Full MVP: discover, excavate, compare, evaluate, replay, LLM-narrated Field Reports (with deterministic fallback), read-only web dashboard. No trading, no predictions.",
   "devDependencies": {
     "@types/node": "^24.19.5",
     "typescript": "5.9"
@@ -17,5 +17,5 @@
     "test": "npm run build && node --test dist/tests/*.test.js"
   },
   "type": "module",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

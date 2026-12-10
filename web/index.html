@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Market Atlas</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 0 14px 40px; max-width: 760px; margin-left: auto; margin-right: auto; color: #1a1a1a; background: #fff; line-height: 1.45; }
+  header { padding: 14px 0 8px; border-bottom: 1px solid #ddd; }
+  h1 { font-size: 1.3rem; margin: 0; }
+  h2 { font-size: 1.05rem; margin: 20px 0 6px; }
+  p.sub { color: #555; margin: 4px 0 0; font-size: 0.9rem; }
+  a { color: #0b5cad; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-top: 12px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 10px; }
+  .card b { display: block; font-size: 1.3rem; }
+  .card span { color: #555; font-size: 0.85rem; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #eee; vertical-align: top; }
+  th { color: #555; font-weight: 600; }
+  pre { white-space: pre-wrap; word-wrap: break-word; background: #f6f6f6; border: 1px solid #e5e5e5; border-radius: 8px; padding: 12px; font-size: 0.85rem; }
+  .muted { color: #555; font-size: 0.9rem; }
+  .warn { background: #fff8e1; border: 1px solid #f0d48a; border-radius: 8px; padding: 10px; font-size: 0.9rem; }
+  .back { display: inline-block; margin-top: 10px; }
+  #app .loading { color: #555; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Market Atlas</h1>
+  <p class="sub">Deterministic market intelligence for Solana pools — every number below is read from the stored SQLite database. No trading, no predictions, no BUY/SELL.</p>
+</header>
+<main id="app"><p class="loading">Loading…</p></main>
+<script>
+  const app = document.getElementById('app');
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const money = (x) => x === null || x === undefined ? 'n/a' : '$' + Number(x).toLocaleString('en-US', {maximumFractionDigits: 2});
+  const pct = (x, d=1) => x === null || x === undefined ? 'n/a' : (x * 100).toFixed(d) + '%';
+
+  async function get(path) {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error(path + ' -> HTTP ' + r.status);
+    return r.json();
+  }
+
+  async function overview() {
+    const o = await get('/api/overview');
+    const s = o.survival;
+    app.innerHTML = `
+      <div class="cards">
+        <div class="card"><b>${o.pools}</b><span>pools tracked</span></div>
+        <div class="card"><b>${o.signals}</b><span>signals detected</span></div>
+        <div class="card"><b>${o.outcomes}</b><span>outcome windows evaluated</span></div>
+        <div class="card"><b>${o.candles}</b><span>daily candles stored</span></div>
+        <div class="card"><b>${s.survivalRate === null ? 'n/a' : pct(s.survivalRate)}</b><span>survival rate (conclusive only, n=${s.conclusive})</span></div>
+        <div class="card"><b>${o.raw_responses}</b><span>raw API responses preserved</span></div>
+      </div>
+      <p class="muted">Outcomes: ${s.survived} SURVIVED · ${s.deadEnd} DEAD_END · ${s.inconclusive} INCONCLUSIVE. Wilson 95% CI: ${s.wilson95 ? pct(s.wilson95.lower) + '–' + pct(s.wilson95.upper) : 'n/a'}.${s.conclusive < 10 ? ' Sample size is small — do not treat this rate as reliable.' : ''}</p>
+      <p class="warn">Known limitation (pending end audit): survival thresholds are absolute ($500 volume / $1000 liquidity), so at these volumes SURVIVED is near-automatic. The rate above is correct under the stated rule, not a prediction.</p>
+      <h2>Recent investigations</h2>
+      ${o.recentSignals.length === 0 ? '<p class="muted">No signals yet — run <code>atlas scan</code> then <code>atlas excavate &lt;pool&gt;</code>.</p>' : `
+      <table><thead><tr><th>Signal</th><th>Date</th><th>Pool</th><th>Volume vs baseline</th></tr></thead><tbody>
+      ${o.recentSignals.map((x) => `<tr><td><a href="#/signal/${x.id}">#${x.id}</a></td><td>${esc(x.date)}</td><td>${esc(x.symbols || '')}<br><span class="muted">${esc((x.poolAddress || '').slice(0, 12))}…</span></td><td>${money(x.observedValue)} vs ${money(x.baselineValue)}</td></tr>`).join('')}
+      </tbody></table>`}`;
+  }
+
+  async function detail(id) {
+    const d = await get('/api/signals/' + id);
+    const rep = await get('/api/signals/' + id + '/report');
+    const ev = d.signal.evidence.feature;
+    app.innerHTML = `
+      <a class="back" href="#/">&larr; Overview</a>
+      <h2>Signal #${d.signal.id} — ${esc(d.signal.signal_type)}</h2>
+      <p class="muted">${esc(d.pool.base_token_symbol)} / ${esc(d.pool.quote_token_symbol)} · ${esc(d.pool.pool_address)} · event ${esc(d.signal.detected_at ? new Date(d.signal.detected_at * 1000).toISOString().slice(0, 10) : '')} · engine ${esc(d.signal.engine_version)}</p>
+      <h2>Metrics</h2>
+      <table><tbody>
+        <tr><th>Daily volume</th><td>${money(ev.volume)}</td></tr>
+        <tr><th>14-day baseline</th><td>${money(ev.volumeBaseline)} (${ev.baselineCount} candles)</td></tr>
+        <tr><th>Volume acceleration</th><td>${ev.volumeAccel === null ? 'n/a' : ev.volumeAccel.toFixed(2) + 'x'}</td></tr>
+        <tr><th>Daily price change</th><td>${ev.priceChangePct === null ? 'n/a' : ev.priceChangePct.toFixed(2) + '%'}</td></tr>
+        <tr><th>Volatility</th><td>${ev.volatilityPct === null ? 'n/a' : ev.volatilityPct.toFixed(2) + '%'}</td></tr>
+        <tr><th>VLR</th><td>${ev.vlr === null ? 'null — no liquidity snapshot existed at or before the event' : ev.vlr.toFixed(4)}</td></tr>
+        <tr><th>Data completeness</th><td>${pct(ev.completeness, 0)}</td></tr>
+      </tbody></table>
+      <p class="muted">${esc(d.signal.evidence.interpretation || '')}</p>
+      <h2>Evidence timeline</h2>
+      <p>Replay reproduced from point-in-time data: <b>${d.replay.reproduced ? 'YES' : 'NO'}</b> (cutoff ${esc(d.replay.cutoffIso)}). Re-run in the CLI: <code>atlas replay ${d.signal.id}</code>.</p>
+      ${d.replay.notes.map((n) => `<p class="muted">• ${esc(n)}</p>`).join('')}
+      <h2>Historical matches</h2>
+      ${d.matches.length === 0 ? '<p class="muted">No comparable historical events.</p>' : `<table><thead><tr><th>Date</th><th>Pool</th><th>Similarity</th><th>7d / 14d</th></tr></thead><tbody>
+      ${d.matches.map((m) => `<tr><td>${esc(m.eventDate)}</td><td>${esc(m.poolAddress.slice(0, 12))}…</td><td>${m.similarity.toFixed(3)}</td><td>${esc(m.outcome7d || '—')} / ${esc(m.outcome14d || '—')}</td></tr><tr><td colspan="4" class="muted">${esc(m.explanation)}</td></tr>`).join('')}
+      </tbody></table>`}
+      <h2>Outcome statistics</h2>
+      ${d.outcomes.length === 0 ? '<p class="muted">Not evaluated yet — run <code>atlas evaluate</code> once the windows have elapsed.</p>' : `<ul>${d.outcomes.map((o) => `<li>${o.evaluation_window_days}-day window: <b>${esc(o.outcome_label)}</b></li>`).join('')}</ul>`}
+      <h2>Field Report</h2>
+      <p class="muted">Source: ${esc(rep.model)} · prompt ${esc(rep.promptVersion)}${rep.stored ? ' · stored in the reports table' : ' · generated on demand (deterministic)'}.</p>
+      <pre>${esc(rep.markdown)}</pre>`;
+  }
+
+  async function route() {
+    try {
+      const m = location.hash.match(/^#\/signal\/(\d+)$/);
+      if (m) await detail(Number(m[1]));
+      else await overview();
+    } catch (e) {
+      app.innerHTML = '<p>Failed to load: ' + esc(e.message) + '</p><p><a href="#/">Back to overview</a></p>';
+    }
+  }
+  window.addEventListener('hashchange', route);
+  route();
+</script>
+</body>
+</html>

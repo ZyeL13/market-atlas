@@ -48,9 +48,17 @@ Counts of SURVIVED / DEAD_END / INCONCLUSIVE, survival rate computed on **conclu
 
 `atlas replay <signal-id>` re-runs detection using only rows with timestamp ≤ the signal's `detected_at` (point-in-time cutoff). Historical matches are restricted to events strictly before the cutoff, and a match's outcome is shown only if its full evaluation window had elapsed by the cutoff ("not yet known at detection time" otherwise). Tests inject a huge future candle and assert the replay is byte-identical.
 
+## LLM synthesis (Phase 5)
+
+The LLM is a narrative layer only, never the analytical authority. It receives the compact payload described in `docs/API.md` (aggregates and stored outcomes — never raw candles), narrates the six-section Field Report, and its text is validated against the payload: every number must be traceable to the payload, all six sections must be present, the signal ID must be cited, and BUY/SELL recommendations, accumulation claims, and predictions are rejected. Confidence (survival rate, Wilson CI) is computed deterministically by the engine and passed in; the LLM may explain it but cannot change it. Any provider error or validation failure falls back to the deterministic Markdown report, and the fallback reason is recorded in the `reports` table. The system is fully operational with no LLM key configured.
+
+## Web interface (Phase 7)
+
+`atlas serve` exposes stored data read-only (see `docs/API.md`). The dashboard shows overview totals, survival statistics, recent investigations, and per-signal detail (metrics, evidence timeline, matches, outcomes, Field Report). It runs no calculations of its own: counts are database reads and matches reuse the CLI's shared matching path.
+
 ## Known limitations (2026-12-10)
 
-- **Absolute survival floor.** `survivalMinVolumeUsd` ($500) is absolute, not relative to the pool's own scale. In the live run the detected pools trade $10k–$800k/day, so all 10 evaluated windows came out SURVIVED. The outcomes are correct under the stated rule, but the rule barely discriminates at this scale. A relative rule (e.g. mean volume ≥ 10% of event-day volume, or ≥ 10% of the 14-day baseline) is the recommended next revision — deliberately not applied retroactively to the recorded outcomes.
+- **Absolute survival floor — pending end audit.** `survivalMinVolumeUsd` ($500) is absolute, not relative to the pool's own scale. In the live run the detected pools trade $10k–$800k/day, so all 10 evaluated windows came out SURVIVED. The outcomes are correct under the stated rule, but the rule barely discriminates at this scale. A relative rule (e.g. mean volume ≥ 10% of event-day volume, or ≥ 10% of the 14-day baseline) is the recommended next revision — deliberately not applied retroactively to the recorded outcomes, and deliberately NOT changed during the full-MVP build either: per the user's explicit decision (10 Dec 2026, "finish the MVP, audit at the end"), the threshold fix is reserved for the end audit. No outcome-evaluation rule was retuned and the DB was not re-evaluated under a new rule in v1.1.0.
 - **VLR is null for all historical signals** until the operator accumulates daily liquidity snapshots by running `atlas ingest` over time. This is a data-availability fact, not a bug.
 - **Small match population.** 5 live signals means pattern matching has few candidates; similarity scores are honest but low-information until the database grows.
 - **Daily resolution only.** Intraday structure (e.g. a spike inside one day) is invisible.

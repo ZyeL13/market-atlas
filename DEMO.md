@@ -4,7 +4,7 @@ Reproducible via `npm run demo` (or `bash scripts/demo.sh`). Uses stored real da
 
 ## 0:00–0:30 — Concept
 
-Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COMPARE → EVALUATE → REPORT. It finds unusual turnover in Solana pools, compares it with similar past events, and reports what happened after them — with every number reproducible from the SQLite database. No LLM, no trading, no predictions.
+Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COMPARE → EVALUATE → REPORT. It finds unusual turnover in Solana pools, compares it with similar past events, and reports what happened after them — with every number reproducible from the SQLite database. An LLM may narrate a Field Report, but it never computes a number; a read-only web dashboard exposes the same stored data. No trading, no predictions.
 
 ## 0:30–1:00 — Scan
 
@@ -22,9 +22,13 @@ Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COM
 
 `atlas replay 1` reproduces signal #1 using only data available on 2026-10-24. Matches and outcomes that were not yet knowable then are shown as "not yet known at detection time". The replay test suite proves a future candle cannot change a replay.
 
-## 2:45–3:00 — Field Report
+## 2:45–3:00 — Field Report (LLM-narrated, or deterministic fallback)
 
-`atlas report 1` prints the deterministic Markdown Field Report: summary, observations, historical comparisons, what happened after, evidence, and uncertainties — with no BUY/SELL recommendation. Saved at `examples/field-report-signal-1.md`; machine-readable evidence at `examples/evidence-signal-1.json`.
+`atlas report 1 --llm` narrates the deterministic payload with an LLM when `LLM_API_KEY` is set — the returned text is validated against the payload numbers (a contradiction falls back to the deterministic report). In this environment no LLM key is configured, so the demo shows the fallback and says so. A live LLM-narrated report for signal #1 already exists and passed validation with 0 issues: `examples/llm-field-report-signal-1.md` (gpt-6-luna via Coarena, free tier, 2026-12-10; stored in the `reports` table). The deterministic report is at `examples/field-report-signal-1.md`; machine-readable evidence at `examples/evidence-signal-1.json`.
+
+## 3:00–3:30 — Web dashboard (read-only)
+
+`atlas serve` starts a built-in HTTP server (default `http://127.0.0.1:3000`). The Overview page shows stored totals, survival statistics, and recent investigations; the Signal Detail page shows metrics, the evidence timeline, historical matches, outcome statistics, and the Field Report. The API (`/api/overview`, `/api/signals/<id>`, `/api/signals/<id>/report`, `/api/status`) reads only from SQLite through the same code paths as the CLI — it computes no signals, features, or outcomes of its own. The demo starts the server, curls the endpoints, and stops it.
 
 ## Bonus — the DEAD_END path (simulated, labelled)
 

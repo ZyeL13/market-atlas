@@ -8,26 +8,31 @@ import {
   dbStats, utcNow, type CandleRow, type SnapshotRow,
 } from "./db.js";
 import { GeckoTerminalClient, splitPoolName } from "./gecko.js";
-import { computeFeatures } from "./features.js";
-import { detectSignals, matchPatterns, evaluateOutcome, patternStats, type MatchCandidate } from "./engine.js";
+import { detectSignals, matchPatterns, evaluateOutcome, patternStats } from "./engine.js";
+import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
+import { generateFieldReport, resolveLlmProvider } from "./llm.js";
+import { serveAtlas } from "./web.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.0.0 (MVP core: phases 1-4 + 6, no LLM, no web)";
+const VERSION = "market-atlas 1.1.0 (full MVP: phases 1-4 + 5 + 6 + 7)";
 
-interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; }
+interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; }
 
 function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
   const positional: string[] = [];
-  const flags: Flags = { json: false, replay: false };
+  const flags: Flags = { json: false, replay: false, llm: false };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") flags.json = true;
     else if (a === "--replay") flags.replay = true;
+    else if (a === "--llm") flags.llm = true;
     else if (a === "--out" && args[i + 1]) flags.out = args[++i];
     else if (a === "--limit" && args[i + 1]) flags.limit = Number(args[++i]);
     else if (a === "--pages" && args[i + 1]) flags.pages = Number(args[++i]);
+    else if (a === "--port" && args[i + 1]) flags.port = Number(args[++i]);
+    else if (a === "--host" && args[i + 1]) flags.host = args[++i];
     else if (a.startsWith("--")) throw new Error(`unknown flag: ${a}`);
     else positional.push(a);
   }
@@ -79,24 +84,9 @@ async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTe
   return { poolId: pool.id, candlesNew, candlesTotal, liquidityUsd: detail.reserveUsd };
 }
 
-/** Build match candidates from stored signals, excluding the target itself and overlapping windows (same pool, within 14d). */
-function buildCandidates(db: DatabaseSync, config: AtlasConfig, excludeSignalId: number, excludePoolId: number, excludeDetectedAt: number): MatchCandidate[] {
-  const rows = db.prepare(
-    "SELECT s.*, p.pool_address FROM signals s JOIN pools p ON p.id = s.pool_id WHERE s.id != ? ORDER BY s.detected_at ASC",
-  ).all(excludeSignalId) as unknown as (import("./db.js").SignalRow & { pool_address: string })[];
-  const out: MatchCandidate[] = [];
-  for (const r of rows) {
-    if (r.pool_id === excludePoolId && Math.abs(r.detected_at - excludeDetectedAt) < 14 * 86400) continue; // overlapping window
-    const candles = getCandles(db, r.pool_id, "day", r.detected_at);
-    const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
-      .all(r.pool_id, r.detected_at) as unknown as SnapshotRow[];
-    const feat = computeFeatures(candles, snaps, config.baselineDays).find((f) => f.timestamp === r.detected_at);
-    if (!feat) continue;
-    const outcomes = getOutcomes(db, r.id);
-    const pick = (w: number): string | null => outcomes.find((o) => o.evaluation_window_days === w)?.outcome_label ?? null;
-    out.push({ poolId: r.pool_id, poolAddress: r.pool_address, detectedAt: r.detected_at, features: feat, outcome7d: pick(7), outcome14d: pick(14) });
-  }
-  return out;
+/** Build match candidates from stored signals — shared with the web API (see src/matches.ts). */
+function buildCandidatesForCompare(db: DatabaseSync, config: AtlasConfig, excludeSignalId: number, excludePoolId: number, excludeDetectedAt: number) {
+  return buildCandidates(db, config, excludeSignalId, excludePoolId, excludeDetectedAt);
 }
 
 async function main(): Promise<void> {
@@ -105,7 +95,7 @@ async function main(): Promise<void> {
   const { positional, flags } = parseFlags(rest);
 
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-    console.log(`${VERSION}\n\nUsage: atlas <command> [args] [--json] [--out <file>] [--limit N] [--pages N]\n\n` +
+    console.log(`${VERSION}\n\nUsage: atlas <command> [args] [--json] [--out <file>] [--limit N] [--pages N] [--llm] [--port N] [--host H]\n\n` +
       `  init                    Initialize database and migrations\n` +
       `  scan                    Discover trending + new pools and ingest candidates\n` +
       `  ingest <pool-address>   Fetch historical daily data for one pool\n` +
@@ -113,10 +103,12 @@ async function main(): Promise<void> {
       `  compare <signal-id>     Show historical pattern matches for a signal\n` +
       `  evaluate                Evaluate pending 7-day and 14-day outcomes\n` +
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
-      `  report <signal-id>      Generate a deterministic Markdown Field Report\n` +
+      `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
+      `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
       `  status                  Show ingestion and database health\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
-      `  version                 Print version\n`);
+      `  version                 Print version\n` +
+      `\nLLM report: set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) to enable --llm. Without a key, --llm falls back to the deterministic report and says so.\n`);
     return;
   }
   if (cmd === "version") { console.log(VERSION); return; }
@@ -207,7 +199,7 @@ async function main(): Promise<void> {
       if (!signal) fail(`signal not found: ${positional[0]}`);
       const pool = getPoolById(db, signal.pool_id);
       const evidence = JSON.parse(signal.evidence_json) as unknown as { feature: import("./features.js").DayFeatures };
-      const candidates = buildCandidates(db, config, id, signal.pool_id, signal.detected_at);
+      const candidates = buildCandidatesForCompare(db, config, id, signal.pool_id, signal.detected_at);
       const matches = matchPatterns(evidence.feature, candidates);
       const human = matches.length === 0
         ? `No comparable historical events found for signal #${id}.`
@@ -264,6 +256,21 @@ async function main(): Promise<void> {
     case "report": {
       const id = Number(positional[0]);
       if (!Number.isInteger(id)) fail("report requires a signal id");
+      if (flags.llm) {
+        const provider = resolveLlmProvider(process.env);
+        const gen = await generateFieldReport(db, id, config, provider);
+        if (flags.out) {
+          mkdirSync(dirname(resolve(flags.out)), { recursive: true });
+          writeFileSync(resolve(flags.out), gen.markdown);
+          emit(flags, { signalId: id, source: gen.source, model: gen.model, promptVersion: gen.promptVersion, out: flags.out },
+            `Field Report for signal #${id} (${gen.source}, model ${gen.model}) written to ${flags.out}`);
+        } else if (flags.json) {
+          emit(flags, { signalId: id, source: gen.source, model: gen.model, promptVersion: gen.promptVersion, validationIssues: gen.validationIssues, fallbackReason: gen.fallbackReason, markdown: gen.markdown }, "");
+        } else {
+          console.log(gen.markdown);
+        }
+        break;
+      }
       const md = buildFieldReport(db, id, config);
       if (flags.out) {
         mkdirSync(dirname(resolve(flags.out)), { recursive: true });
@@ -278,6 +285,19 @@ async function main(): Promise<void> {
         db.prepare("INSERT INTO reports (signal_id, generated_at, model, prompt_version, report_json) VALUES (?, ?, ?, ?, ?)")
           .run(id, utcNow(), "deterministic-markdown/1.0", "field-report/1.0", JSON.stringify({ markdown: md }));
       }
+      break;
+    }
+    case "serve": {
+      const host = flags.host ?? "127.0.0.1";
+      const port = flags.port ?? 3000;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`invalid --port: ${flags.port}`);
+      const server = await serveAtlas(db, config, host, port);
+      console.log(`Market Atlas web dashboard at http://${host}:${port}/ (read-only, Ctrl+C to stop)`);
+      await new Promise<void>((resolvePromise) => {
+        const shutdown = () => { server.close(() => resolvePromise()); };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
+      });
       break;
     }
     case "status": {

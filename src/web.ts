@@ -1,0 +1,115 @@
+import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { DatabaseSync } from "node:sqlite";
+import type { AtlasConfig } from "./config.js";
+import { dbStats, getOutcomes, getPoolById, getSignalById, listSignals } from "./db.js";
+import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
+import { buildCandidates } from "./matches.js";
+import { replaySignal } from "./replay.js";
+import { buildFieldReport } from "./report.js";
+
+/**
+ * Phase 7 — minimal web interface. Read-only: it ONLY exposes data already
+ * stored in SQLite, through the same engine code paths the CLI uses.
+ * It never computes signals, features, or outcomes of its own — the overview
+ * counts come from dbStats/listSignals, signal detail replays stored evidence,
+ * and matches come from the shared buildCandidates + matchPatterns path.
+ */
+
+const WEB_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../web");
+
+function json(res: ServerResponse, status: number, obj: unknown): void {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function overview(db: DatabaseSync) {
+  const stats = dbStats(db);
+  const allOutcomes = db.prepare("SELECT outcome_label FROM outcomes").all() as unknown as { outcome_label: string }[];
+  const survival = patternStats(allOutcomes.map((o) => o.outcome_label as OutcomeLabel));
+  const recent = listSignals(db, 10).map((s) => {
+    const pool = getPoolById(db, s.pool_id);
+    return {
+      id: s.id, type: s.signal_type, detectedAt: s.detected_at,
+      date: new Date(s.detected_at * 1000).toISOString().slice(0, 10),
+      poolAddress: pool?.pool_address ?? null,
+      symbols: pool ? `${pool.base_token_symbol ?? "?"} / ${pool.quote_token_symbol ?? "?"}` : null,
+      observedValue: s.observed_value, baselineValue: s.baseline_value, priceChangePct: s.price_change_pct,
+    };
+  });
+  return { ...stats, survival, recentSignals: recent };
+}
+
+function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
+  const signal = getSignalById(db, id);
+  if (!signal) return null;
+  const pool = getPoolById(db, signal.pool_id);
+  const evidence = JSON.parse(signal.evidence_json) as unknown as Record<string, unknown>;
+  const outcomes = getOutcomes(db, id);
+  const candidates = buildCandidates(db, config, id, signal.pool_id, signal.detected_at);
+  const feature = (evidence.feature ?? null) as Parameters<typeof matchPatterns>[0] | null;
+  const matches = feature ? matchPatterns(feature, candidates) : [];
+  const replay = replaySignal(db, id, config);
+  return {
+    signal: { ...signal, evidence },
+    pool,
+    outcomes,
+    matches,
+    replay: { reproduced: replay.reproduced, cutoffIso: replay.cutoffIso, notes: replay.notes },
+  };
+}
+
+export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server {
+  const indexHtml = readFileSync(resolve(WEB_DIR, "index.html"), "utf-8");
+  return createServer((req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method !== "GET") { json(res, 405, { error: "method not allowed — this API is read-only" }); return; }
+      if (url.pathname === "/" || url.pathname === "/index.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(indexHtml) });
+        res.end(indexHtml);
+        return;
+      }
+      if (url.pathname === "/api/overview") { json(res, 200, overview(db)); return; }
+      if (url.pathname === "/api/status") {
+        json(res, 200, { stats: dbStats(db), engineVersion: config.engineVersion, evaluationVersion: config.evaluationVersion, network: config.network });
+        return;
+      }
+      const signalMatch = url.pathname.match(/^\/api\/signals\/(\d+)(\/report)?$/);
+      if (signalMatch) {
+        const id = Number(signalMatch[1]);
+        if (signalMatch[2] === "/report") {
+          const latest = db.prepare("SELECT * FROM reports WHERE signal_id = ? ORDER BY id DESC LIMIT 1").get(id) as unknown as { model: string; prompt_version: string; generated_at: string; report_json: string } | undefined;
+          if (latest) {
+            const parsed = JSON.parse(latest.report_json) as { markdown?: string };
+            json(res, 200, { signalId: id, model: latest.model, promptVersion: latest.prompt_version, generatedAt: latest.generated_at, markdown: parsed.markdown ?? null, stored: true });
+          } else {
+            const signal = getSignalById(db, id);
+            if (!signal) { json(res, 404, { error: `signal not found: ${id}` }); return; }
+            json(res, 200, { signalId: id, model: "deterministic-markdown/1.0", promptVersion: "field-report/1.0", generatedAt: null, markdown: buildFieldReport(db, id, config), stored: false });
+          }
+          return;
+        }
+        const detail = signalDetail(db, config, id);
+        if (!detail) { json(res, 404, { error: `signal not found: ${id}` }); return; }
+        json(res, 200, detail);
+        return;
+      }
+      json(res, 404, { error: `not found: ${url.pathname}` });
+    } catch (e) {
+      json(res, 500, { error: (e as Error).message });
+    }
+  });
+}
+
+/** Start the server; resolves with the listening server once bound. */
+export function serveAtlas(db: DatabaseSync, config: AtlasConfig, host: string, port: number): Promise<Server> {
+  return new Promise((resolvePromise, reject) => {
+    const server = createAtlasServer(db, config);
+    server.once("error", reject);
+    server.listen(port, host, () => resolvePromise(server));
+  });
+}
