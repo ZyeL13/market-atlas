@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0 — 2026-12-10 (audit-fix: v1.1.0 end audit, verdict REJECT → all HIGHs + all MEDIUMs fixed)
+
+- **H1 — VLR gate enforced** (`src/engine.ts`): `vlrPass === false` now blocks the signal; `vlrPass === null` (no VLR data) still skips the check. Regression tests: VLR accel 1.5x blocks, 4x passes, no-snapshot passes.
+- **H2 — calendar-window completeness** (`src/features.ts`): `completenessRatio` now counts candles in the 14-day calendar window ending at the candle (15 calendar days inclusive), not the span of the last 15 candles. Audit worked examples now pass (days {12, 17..30} → 14/15 = 0.933; gap at window start → 11/15 = 0.733).
+- **M-SURV — relative survival rule**: mean daily volume over the evaluation window must clear BOTH the absolute $500 floor AND 10% of the event-day volume (new config `survivalRelativeVolumePct: 10`); $1000 liquidity rule unchanged. `engineVersion` → `atlas-engine/1.1.0`, `evaluationVersion` → `atlas-eval/1.1.0`. Live DB re-excavated + re-evaluated: the 5 signals are unchanged (identical evidence, only the version stamp moved) and all 10 outcomes remain SURVIVED under the stricter rule (post-event means 15.6–77.7% of event-day volume).
+- **M-DEMO — demo from a clean clone**: new `scripts/rebuild-db-from-raw.mjs` rebuilds the live DB from shipped `data/raw/*.json` (no live API calls; 17× 429 error bodies skipped); `scripts/demo.sh` Part 1 runs it when the DB is missing/empty. Verified: rebuilt DB matches the live DB exactly (8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, identical evidence), and `npm run demo` exits 0 from a fresh copy of the tree.
+- **M1 — config validation** (`src/config.ts`): `loadConfig` validates ranges/types and throws loudly (CLI exits non-zero) on out-of-range, wrong-type, or null values; never coerces.
+- **M2/M3/M5 — LLM validator** (`src/llm.ts`): the blanket number seed is gone — a number is allowed only if traceable to the payload, with unit-aware checks ("7x", "12 pools", "9 days" are now caught; genuine payload numbers pass); BUY/SELL detection covers bare verdicts ("Recommendation: BUY", "Verdict: SELL", "This is a buy."); the six sections must be Markdown headings in order (narrative "after" never satisfies a section). Payload now carries the Wilson confidence level (`confidence: { levelPct: 95, z: 1.96 }`) so "95%" is traceable.
+- **M4 — replay overlap exclusion** (`src/replay.ts`): the identical 14-day same-pool exclusion from `matches.ts` now applies to replay matches; replay and compare agree.
+- **M6 — busy_timeout** (`src/db.ts`): `PRAGMA busy_timeout = 5000` (config `dbBusyTimeoutMs`); a second writer waits instead of failing instantly.
+- **M7 — load-fixture guard** (`scripts/load-fixture.mjs`): refuses without `ATLAS_DB`, and refuses a non-empty non-fixture DB; never defaults to the live DB.
+- **F1 — ingestion caps** (`src/gecko.ts`): 10 MB response cap (Content-Length pre-check + abort-on-overflow streaming), 1000-row OHLCV cap (most recent kept), error (non-2xx) bodies are no longer persisted, retention capped at newest 200 `data/raw` files / 1000 `raw_responses` rows.
+- **W1 — report serving** (`src/web.ts`): `/api/signals/<id>/report` serves the latest LLM (non-fallback) report when one exists, falling back to the latest deterministic row only otherwise; response marks the source.
+- **L3 mechanism (enabling work for re-evaluation)**: `insertSignal` upserts (re-excavation refreshes stored evidence in place, same id); new `src/evaluate.ts` (`evaluatePendingOutcomes`) recomputes outcomes whose stored `evaluation_version` differs from the configured one; `atlas evaluate` reports re-evaluated windows.
+- **Docs/version**: `package.json` 1.2.0, `package-lock.json` regenerated (was stale at 1.0.0, audit F8); README test count fixed; TEST-REPORT's false "no live rate-limit episode" line corrected (17× 429 bodies were received and preserved during the 2026-12-10 live run); v1.1.0 "38 tests" corrected to 37 (the runner counts 37 test cases in that tree).
+- **Tests: 78/78 pass** (37 at v1.1.0 + 41 new regression tests, one per audit repro case). Not pushed to GitHub — the fixed tree stays local pending the user's decision on push / audit round 2.
+
 ## 1.1.0 — 2026-12-10 (full MVP: Phases 5 + 7 + 8 + 9)
 
 - Phase 5 LLM synthesis (`src/llm.ts`): provider abstraction (`LlmProvider` + OpenAI-compatible provider, env `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`, 30s timeout, retry with backoff, prompt `llm-field-report/1.0`). Input is only the compact validated JSON payload (≤12,000 chars, no raw candles). Output validated against payload numbers (no invented numbers, no BUY/SELL, no accumulation claims, all six sections, signal ID cited); any provider error or validation failure falls back to the deterministic Markdown report and records the reason. Reports stored in the existing `reports` table with real model + prompt version.
@@ -25,5 +42,5 @@
 
 ## Unreleased / out of scope for this build
 
-- Survival-threshold revision (relative floor) — reserved for the end audit, per user decision.
+- Survival-threshold revision (relative floor) — DONE in v1.2.0 (see above).
 - Hourly-candle CLI support.

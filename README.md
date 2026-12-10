@@ -2,7 +2,7 @@
 
 Deterministic crypto market intelligence for Solana token pools. Discover → Excavate → Compare → Evaluate → Report. Every conclusion is reproducible from stored data and explicit calculation rules.
 
-**Scope of this build (full MVP, Phases 1–4 + 5 + 6 + 7, v1.1.0):** GeckoTerminal ingestion, SQLite storage, deterministic signal engine, evidence replay, LLM-narrated Field Reports (validated against the deterministic payload, with a deterministic fallback when no LLM key is configured), full CLI, and a read-only web dashboard. **Out of scope / pending end audit:** the survival-threshold revision (the absolute $500 floor barely discriminates — deliberately NOT retuned in this build, per the user's decision; see [docs/METHODOLOGY.md](docs/METHODOLOGY.md)).
+**Scope of this build (full MVP, Phases 1–4 + 5 + 6 + 7, v1.2.0):** GeckoTerminal ingestion, SQLite storage, deterministic signal engine, evidence replay, LLM-narrated Field Reports (validated against the deterministic payload, with a deterministic fallback when no LLM key is configured), full CLI, and a read-only web dashboard. **v1.2.0 is the audit-fix release** for the v1.1.0 end audit (verdict REJECT): it fixes both HIGH findings (VLR gate, calendar-window completeness) and all MEDIUM findings, including the relative survival rule — see [CHANGELOG.md](CHANGELOG.md) and [TEST-REPORT.md](TEST-REPORT.md).
 
 **What Market Atlas is NOT:** a trading bot, a price-prediction engine, an LLM signal generator, a wallet surveillance tool. Signals mean *unusual turnover*, never accumulation and never a BUY/SELL recommendation.
 
@@ -11,7 +11,7 @@ Deterministic crypto market intelligence for Solana token pools. Discover → Ex
 ```bash
 node --version   # >= 24 (uses built-in node:sqlite, no native deps)
 npm install
-npm test         # build + 25 tests (node:test, built-in)
+npm test         # build + 78 tests (node:test, built-in)
 npm run build
 node dist/src/cli.js init
 node dist/src/cli.js scan --limit 5   # discover + ingest (respects ~30 req/min)
@@ -51,7 +51,7 @@ All commands accept `--json` for machine-readable output and exit non-zero on fa
 
 ## Configuration
 
-`atlas.config.json` — all thresholds live here, not in engine code: `minLiquidityUsd` (1000), `minCandles` (15), `minCompleteness` (0.8), `baselineDays` (14), `volumeAccelMultiplier` (3), `vlrMultiplier` (3), `priceChangeCapPct` (10), `survivalMinLiquidityUsd` (1000), `survivalMinVolumeUsd` (500), `evaluationWindowsDays` ([7, 14]). No API keys are needed for the public GeckoTerminal API; none are stored anywhere in this repo.
+`atlas.config.json` — all thresholds live here, not in engine code: `minLiquidityUsd` (1000), `minCandles` (15), `minCompleteness` (0.8), `baselineDays` (14), `volumeAccelMultiplier` (3), `vlrMultiplier` (3), `priceChangeCapPct` (10), `survivalMinLiquidityUsd` (1000), `survivalMinVolumeUsd` (500), `survivalRelativeVolumePct` (10 — mean window volume must also clear 10% of the event-day volume), `evaluationWindowsDays` ([7, 14]), `dbBusyTimeoutMs` (5000). Config values are validated on load: out-of-range, wrong-type, or null values fail loudly instead of being coerced (see [docs/API.md](docs/API.md)). No API keys are needed for the public GeckoTerminal API; none are stored anywhere in this repo.
 
 ## Data model
 
@@ -66,7 +66,7 @@ SQLite (`data/market-atlas.db`, schema v1, migrations in `src/db.ts`, canonical 
 
 ## Known limitations
 
-- Survival thresholds are absolute (`survivalMinVolumeUsd: $500`), not relative to a pool's own baseline. For the large pools in the live run this made SURVIVED near-automatic (10/10 windows). A relative threshold (e.g. mean volume ≥ 10% of event-day volume) would discriminate better; intentionally **not** retuned in the full-MVP build either — per the user's explicit decision ("finish the MVP, audit at the end"), the absolute floor is a known limitation reserved for the end audit. See [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+- Survival now requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (`survivalRelativeVolumePct`, added in v1.2.0). The live run's 10 windows still all evaluate SURVIVED under the stricter rule — post-event means ran 15.6–77.7% of event-day volume (closest margin: signal #1, 14d, 15.6% vs the 10% bar) — so the rule discriminates more in principle but did not flip any recorded outcome. The $1000 liquidity rule is unchanged.
 - VLR is null for all historical signals until daily snapshots accumulate over real operation.
 - Pattern matching currently has few historical samples (5 live signals); similarity scores are explainable but low-information. Wilson CIs are reported and flagged when n is small.
 - Daily candles only in this MVP (hourly endpoint exists in the client, unused by the CLI).
@@ -74,15 +74,15 @@ SQLite (`data/market-atlas.db`, schema v1, migrations in `src/db.ts`, canonical 
 ## Layout
 
 ```
-src/          config, db+migrations, gecko client, features, engine, replay, report, llm, web, cli
+src/          config, db+migrations, gecko client, features, engine, replay, report, llm, web, cli, evaluate
 tests/        node:test suites + deterministic fixture generator
-scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB)
+scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB), rebuild-db-from-raw.mjs (rebuild the live DB from shipped data/raw, no live API calls)
 web/          index.html (static single-page dashboard, no build step)
 docs/         API.md, METHODOLOGY.md
 examples/     live evidence + Field Reports (signal #1: deterministic + LLM-narrated), fixture evidence + report
 migrations/   001_initial_schema.sql
 ```
 
-## Acceptance status (2026-12-10, full MVP v1.1.0)
+## Acceptance status (2026-12-10, audit-fix v1.2.0)
 
-Live smoke test passed: 8 pools, 565 candles, 5 real UNUSUAL_TURNOVER signals, 10/10 outcome windows evaluated, replay reproduces signal #1, compare + report + export all work. Tests: 38/38 pass (25 core + 13 new: LLM payload/validation/provider/fallback, web API). One live LLM call verified (gpt-6-luna via Coarena free tier, request `chatcmpl-foYEU0et5HoKRsoJiu7rizWs`, validation 0 issues). `atlas serve` smoke-tested (overview + signal + report endpoints, index 200). Full detail: [TEST-REPORT.md](TEST-REPORT.md). Pending: end audit — including the survival-threshold revision, which was deliberately left untouched in this build.
+Live smoke test passed: 8 pools, 565 candles, 5 real UNUSUAL_TURNOVER signals, 10/10 outcome windows evaluated, replay reproduces signal #1, compare + report + export all work. Tests: 78/78 pass (37 at v1.1.0 + 41 new regression tests for the audit fixes; the v1.1.0 docs said "38" — the runner counts 37 test cases in that tree). One live LLM call verified (gpt-6-luna via Coarena free tier, request `chatcmpl-foYEU0et5HoKRsoJiu7rizWs`, validation 0 issues). `atlas serve` smoke-tested (overview + signal + report endpoints, index 200). The v1.1.0 end audit (verdict REJECT) is addressed in v1.2.0: H1/H2 + all MEDIUMs fixed, live DB re-excavated and re-evaluated under engine/eval 1.1.0 — the 5 signals are unchanged (identical evidence, only the version stamp moved) and all 10 outcomes remain SURVIVED under the stricter relative rule. `npm run demo` verified from a clean copy of the tree (no `data/*.db`): the live DB rebuilds from shipped `data/raw/*.json` and the demo exits 0. Full detail: [TEST-REPORT.md](TEST-REPORT.md). Pending: audit round 2.

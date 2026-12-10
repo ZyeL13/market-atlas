@@ -1,1 +1,30 @@
-{"baselineDays":14,"dbPath":"data/market-atlas.db","engineVersion":"atlas-engine/1.0.0","evaluationVersion":"atlas-eval/1.0.0","evaluationWindowsDays":[7,14],"geckoTerminalBaseUrl":"https://api.geckoterminal.com/api/v2","maxLiquidityUsd":null,"maxRetries":3,"minAgeDays":0,"minCandles":15,"minCompleteness":0.8,"minLiquidityUsd":1000,"minRequestIntervalMs":2100,"network":"solana","priceChangeCapPct":10,"rawDir":"data/raw","requestTimeoutMs":15000,"scanPages":1,"scanPerPage":20,"survivalMinLiquidityUsd":1000,"survivalMinVolumeUsd":500,"vlrMultiplier":3,"volumeAccelMultiplier":3}
+{
+  "baselineDays": 14,
+  "dbBusyTimeoutMs": 5000,
+  "dbPath": "data/market-atlas.db",
+  "engineVersion": "atlas-engine/1.1.0",
+  "evaluationVersion": "atlas-eval/1.1.0",
+  "evaluationWindowsDays": [
+    7,
+    14
+  ],
+  "geckoTerminalBaseUrl": "https://api.geckoterminal.com/api/v2",
+  "maxLiquidityUsd": null,
+  "maxRetries": 3,
+  "minAgeDays": 0,
+  "minCandles": 15,
+  "minCompleteness": 0.8,
+  "minLiquidityUsd": 1000,
+  "minRequestIntervalMs": 2100,
+  "network": "solana",
+  "priceChangeCapPct": 10,
+  "rawDir": "data/raw",
+  "requestTimeoutMs": 15000,
+  "scanPages": 1,
+  "scanPerPage": 20,
+  "survivalMinLiquidityUsd": 1000,
+  "survivalMinVolumeUsd": 500,
+  "survivalRelativeVolumePct": 10,
+  "vlrMultiplier": 3,
+  "volumeAccelMultiplier": 3
+}

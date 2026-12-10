@@ -2,6 +2,8 @@
 
 Reproducible via `npm run demo` (or `bash scripts/demo.sh`). Uses stored real data; nothing in the demo is fabricated. If a step shows a limitation, that limitation is part of the demo.
 
+**Fresh clone:** the live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. The demo rebuilds it first from the shipped `data/raw/*.json` files (`scripts/rebuild-db-from-raw.mjs`, no live API calls) when the DB is missing/empty. The rebuild is deterministic and exact: 8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, identical evidence — verified against the live DB. A full `npm run demo` from a fresh copy of the tree (no `data/*.db`, `npm ci` first) exits 0.
+
 ## 0:00–0:30 — Concept
 
 Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COMPARE → EVALUATE → REPORT. It finds unusual turnover in Solana pools, compares it with similar past events, and reports what happened after them — with every number reproducible from the SQLite database. An LLM may narrate a Field Report, but it never computes a number; a read-only web dashboard exposes the same stored data. No trading, no predictions.
@@ -16,7 +18,7 @@ Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COM
 
 ## 1:40–2:20 — Compare + evaluate
 
-`atlas compare 1` shows 4 historical matches with similarity scores and a written explanation for each (e.g. 2026-10-17, similarity 0.546; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` shows all 10 outcome windows across the 5 live signals evaluated as SURVIVED — with the caveat, stated in the methodology, that the absolute $500 survival floor is easily cleared at these volumes.
+`atlas compare 1` shows 4 historical matches with similarity scores and a written explanation for each (e.g. 2026-10-17, similarity 0.546; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` shows all 10 outcome windows across the 5 live signals evaluated as SURVIVED under atlas-eval/1.1.0 — the relative survival rule (mean volume ≥ 10% of event-day volume, plus the $500 floor) did not flip any outcome; the closest margin is signal #1 at 14d (15.6% vs the 10% bar).
 
 ## 2:20–2:45 — Replay
 

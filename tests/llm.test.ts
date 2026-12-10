@@ -120,6 +120,67 @@ test("llm validation: BUY recommendation, accumulation claim, missing section ar
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("llm validation: fabricated unit-qualified numbers are caught (M2)", () => {
+  const { dir, db, id } = setupFixture();
+  try {
+    const payload = buildLlmPayload(db, id, DEFAULT_CONFIG);
+    const base = faithfulText(payload);
+    // "7x" — 7 is a payload windowDays value, but it is NOT an acceleration.
+    assert.ok(validateLlmReport(base + "\nVolume spiked 7x above normal.\n", payload).some((i) => i.includes("7x")));
+    // "12 pools" — only 1 pool is tracked in this fixture DB.
+    assert.ok(validateLlmReport(base + "\nAcross 12 pools, this pattern held.\n", payload).some((i) => i.includes("12")));
+    // "9 days" — no 9-day window or baseline exists in the payload.
+    assert.ok(validateLlmReport(base + "\nThe pattern held for 9 days.\n", payload).some((i) => i.includes("9")));
+    // Genuine payload numbers in the same units still pass.
+    const genuine = base
+      + `\nThe ${(payload.observed.volumeAcceleration ?? 0).toFixed(2)}x acceleration matches the payload.`
+      + `\nAcross ${payload.context.poolsTracked} pools, ${payload.context.signalsTotal} signals were found in ${payload.context.candlesForPool} candles.`
+      + `\nThe 7-day window and the 14-day baseline agree.`;
+    assert.deepEqual(validateLlmReport(genuine, payload), [], `genuine numbers flagged: ${validateLlmReport(genuine, payload).join("; ")}`);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("llm validation: bare BUY/SELL verdicts are caught (M3)", () => {
+  const { dir, db, id } = setupFixture();
+  try {
+    const payload = buildLlmPayload(db, id, DEFAULT_CONFIG);
+    const base = faithfulText(payload);
+    for (const line of [
+      "Recommendation: BUY",
+      "Verdict: SELL",
+      "This is a buy.",
+      "Rating: BUY",
+      "Verdict: long",
+      "Buy now before it moves.",
+    ]) {
+      assert.ok(validateLlmReport(base + `\n${line}\n`, payload).some((i) => /BUY\/SELL/.test(i)), `"${line}" was not flagged`);
+    }
+    // "long run" prose without a trigger word must NOT be flagged.
+    assert.deepEqual(validateLlmReport(base + "\nIn the long run, turnover tends to normalise.\n", payload), []);
+    // Existing control still works.
+    assert.ok(validateLlmReport(base + "\nWe recommend buying this token now.\n", payload).some((i) => /BUY\/SELL/.test(i)));
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("llm validation: sections must be headings in order; narrative 'after' does not count (M5)", () => {
+  const { dir, db, id } = setupFixture();
+  try {
+    const payload = buildLlmPayload(db, id, DEFAULT_CONFIG);
+    const base = faithfulText(payload);
+    // Five headings + a narrative sentence containing "after": the section-4
+    // heading is missing, so "after" must be flagged despite the prose.
+    const noSection4 = base.replace("## 4. What Happened After Similar Events\n", "After the event, volume stayed high for a while.\n");
+    assert.ok(validateLlmReport(noSection4, payload).some((i) => i.includes('"after"')), `expected missing "after" section, got: ${validateLlmReport(noSection4, payload).join("; ")}`);
+    // Headings out of order: section 3 before section 2 must be flagged.
+    const swapped = base
+      .replace("## 2. What Was Observed", "## 2. Historical Comparisons")
+      .replace("## 3. Historical Comparisons", "## 3. What Was Observed");
+    assert.ok(validateLlmReport(swapped, payload).length > 0, "out-of-order sections were not flagged");
+    // The faithful text (six headings, in order) still passes.
+    assert.deepEqual(validateLlmReport(base, payload), []);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("llm provider: mock OpenAI-compatible server — success, retry on 500, timeout, empty reply", async () => {
   let calls = 0;
   const server: Server = createServer((_req, res) => {

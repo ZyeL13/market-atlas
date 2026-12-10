@@ -1,8 +1,15 @@
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readdirSync, statSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import type { AtlasConfig } from "./config.js";
 import type { DatabaseSync } from "node:sqlite";
 import { storeRaw, utcNow } from "./db.js";
+
+/** F1 caps — a hostile or broken upstream must never OOM the process or
+ * flood the disk. Documented in docs/API.md and docs/METHODOLOGY.md. */
+export const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB per response
+export const MAX_OHLCV_ROWS = 1000; // GeckoTerminal daily-OHLCV max per response
+export const MAX_RAW_FILES = 200; // newest data/raw/*.json files kept
+export const MAX_RAW_RESPONSES = 1000; // newest raw_responses rows kept
 
 export class GeckoError extends Error {
   constructor(message: string, public readonly status?: number) { super(message); this.name = "GeckoError"; }
@@ -96,9 +103,12 @@ export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
     if (h < Math.max(o, c) || l > Math.min(o, c)) continue; // internally inconsistent candle: skip
     out.push({ timestamp: ts, open: o, high: h, low: l, close: c, volume: v });
   }
+  // Cap rows per response (F1). GeckoTerminal returns newest-first, so the
+  // first MAX_OHLCV_ROWS are the most recent — keep those, drop older rows.
+  const capped = out.slice(0, MAX_OHLCV_ROWS);
   // GeckoTerminal returns newest-first; store oldest-first for the engine.
-  out.sort((a, b) => a.timestamp - b.timestamp);
-  return out;
+  capped.sort((a, b) => a.timestamp - b.timestamp);
+  return capped;
 }
 
 export class GeckoTerminalClient {
@@ -109,6 +119,35 @@ export class GeckoTerminalClient {
     const wait = this.config.minRequestIntervalMs - (Date.now() - this.lastCallAt);
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     this.lastCallAt = Date.now();
+  }
+
+  /** Read a response body with a hard size cap (F1): Content-Length pre-check
+   * plus an abort-on-overflow stream reader, so an unbounded body can never
+   * OOM the process. Throws GeckoError (not retried) on overflow. */
+  private async readBodyWithCap(res: Response): Promise<string> {
+    const len = res.headers.get("content-length");
+    if (len !== null && Number(len) > MAX_RESPONSE_BYTES) {
+      throw new GeckoError(`GeckoTerminal response too large (Content-Length ${len} bytes > ${MAX_RESPONSE_BYTES} cap)`, res.status);
+    }
+    if (!res.body) return "";
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new GeckoError(`GeckoTerminal response exceeded the ${MAX_RESPONSE_BYTES} byte cap`, res.status);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks).toString("utf-8");
   }
 
   /** GET with timeout, >=2s spacing, exponential backoff on 429/5xx/network errors. */
@@ -129,15 +168,17 @@ export class GeckoTerminalClient {
             headers: { Accept: "application/json;version=20230302", "User-Agent": "market-atlas/1.0" },
           });
         } finally { clearTimeout(timer); }
-        const text = await res.text();
-        this.persistRaw(path, url, text);
+        const text = await this.readBodyWithCap(res);
         if (res.status === 429 || res.status >= 500) {
+          // F1: error bodies are NOT persisted (the old code stored every 429
+          // body into raw_responses + data/raw). Retried, then thrown.
           if (attempt > this.config.maxRetries) throw new GeckoError(`GeckoTerminal ${res.status} after ${attempt} attempts: ${path}`, res.status);
           await new Promise((r) => setTimeout(r, delayMs));
           delayMs *= 2;
           continue;
         }
         if (!res.ok) throw new GeckoError(`GeckoTerminal HTTP ${res.status}: ${path}`, res.status);
+        this.persistRaw(path, url, text); // only 2xx bodies are persisted
         return JSON.parse(text) as unknown;
       } catch (err) {
         if (err instanceof GeckoError) throw err;
@@ -151,12 +192,22 @@ export class GeckoTerminalClient {
   private persistRaw(path: string, url: string, body: string): void {
     try {
       const kind = path.includes("ohlcv") ? "ohlcv" : path.includes("trending") ? "trending_pools" : path.includes("new_pools") ? "new_pools" : "pool";
-      if (this.db) storeRaw(this.db, kind, null, url, body);
+      if (this.db) {
+        storeRaw(this.db, kind, null, url, body);
+        // Prune raw_responses to the newest MAX_RAW_RESPONSES rows (F1).
+        this.db.prepare("DELETE FROM raw_responses WHERE id NOT IN (SELECT id FROM raw_responses ORDER BY id DESC LIMIT ?)").run(MAX_RAW_RESPONSES);
+      }
       const dir = resolve(process.cwd(), this.config.rawDir);
       mkdirSync(dir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const name = `${stamp}_${kind}_${Math.random().toString(36).slice(2, 8)}.json`;
       writeFileSync(join(dir, name), body);
+      // Prune data/raw to the newest MAX_RAW_FILES files (F1).
+      const files = readdirSync(dir)
+        .filter((f) => f.endsWith(".json"))
+        .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.t - a.t);
+      for (const extra of files.slice(MAX_RAW_FILES)) rmSync(join(dir, extra.f));
     } catch { /* audit persistence must never break ingestion */ }
   }
 

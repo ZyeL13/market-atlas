@@ -9,6 +9,7 @@ import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
+import { LLM_MODEL_FALLBACK } from "./llm.js";
 
 /**
  * Phase 7 — minimal web interface. Read-only: it ONLY exposes data already
@@ -82,14 +83,22 @@ export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server
       if (signalMatch) {
         const id = Number(signalMatch[1]);
         if (signalMatch[2] === "/report") {
-          const latest = db.prepare("SELECT * FROM reports WHERE signal_id = ? ORDER BY id DESC LIMIT 1").get(id) as unknown as { model: string; prompt_version: string; generated_at: string; report_json: string } | undefined;
+          // W1: every `report --llm` appends a row, including deterministic
+          // fallbacks — and the latest-by-id row would shadow a validated
+          // live LLM report. Serve the latest LLM (non-fallback) report when
+          // one exists; fall back to the latest deterministic row only when
+          // no LLM report exists for the signal.
+          type ReportRow = { model: string; prompt_version: string; generated_at: string; report_json: string };
+          const latestLlm = db.prepare("SELECT * FROM reports WHERE signal_id = ? AND model != ? ORDER BY id DESC LIMIT 1").get(id, LLM_MODEL_FALLBACK) as unknown as ReportRow | undefined;
+          const latest = latestLlm ?? (db.prepare("SELECT * FROM reports WHERE signal_id = ? ORDER BY id DESC LIMIT 1").get(id) as unknown as ReportRow | undefined);
           if (latest) {
             const parsed = JSON.parse(latest.report_json) as { markdown?: string };
-            json(res, 200, { signalId: id, model: latest.model, promptVersion: latest.prompt_version, generatedAt: latest.generated_at, markdown: parsed.markdown ?? null, stored: true });
+            const isFallback = latest.model === LLM_MODEL_FALLBACK;
+            json(res, 200, { signalId: id, model: latest.model, promptVersion: latest.prompt_version, generatedAt: latest.generated_at, markdown: parsed.markdown ?? null, stored: true, source: isFallback ? "deterministic-fallback" : "llm" });
           } else {
             const signal = getSignalById(db, id);
             if (!signal) { json(res, 404, { error: `signal not found: ${id}` }); return; }
-            json(res, 200, { signalId: id, model: "deterministic-markdown/1.0", promptVersion: "field-report/1.0", generatedAt: null, markdown: buildFieldReport(db, id, config), stored: false });
+            json(res, 200, { signalId: id, model: "deterministic-markdown/1.0", promptVersion: "field-report/1.0", generatedAt: null, markdown: buildFieldReport(db, id, config), stored: false, source: "deterministic-fallback" });
           }
           return;
         }

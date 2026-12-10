@@ -53,6 +53,10 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   const candidates: MatchCandidate[] = [];
   const notes: string[] = [];
   for (const other of otherSignals) {
+    // Same 14-day overlap exclusion as matches.ts buildCandidates: a same-pool
+    // signal detected within 14 days of the target overlaps its window and
+    // must not be a replay match (M4). Kept identical to matches.ts on purpose.
+    if (other.pool_id === pool.id && Math.abs(other.detected_at - cutoff) < 14 * 86400) continue;
     const oc = getCandles(db, other.pool_id, "day", other.detected_at);
     const os = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
       .all(other.pool_id, other.detected_at) as unknown as import("./db.js").SnapshotRow[];

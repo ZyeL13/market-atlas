@@ -101,6 +101,33 @@ test("web: overview reads the database — editing a stored outcome changes the 
   } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("web: report endpoint serves the latest LLM report, not a newer fallback row (W1)", async () => {
+  const { dir, db, ids } = setupTwoPools();
+  const { server, base } = await startServer(db);
+  try {
+    // Store a validated LLM report, then run a no-key --llm fallback (which
+    // appends a newer deterministic row). The API must still serve the LLM one.
+    db.prepare("INSERT INTO reports (signal_id, generated_at, model, prompt_version, report_json) VALUES (?, ?, ?, ?, ?)")
+      .run(ids.SURV, utcNow(), "mock-model", "llm-field-report/1.0", JSON.stringify({ markdown: "# LLM report\nGenuine LLM narration." }));
+    const { generateFieldReport } = await import("../src/llm.js");
+    const fallback = await generateFieldReport(db, ids.SURV, DEFAULT_CONFIG, null);
+    assert.equal(fallback.source, "deterministic-fallback");
+    const res = await fetch(`${base}/api/signals/${ids.SURV}/report`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { model: string; source: string; markdown: string };
+    assert.equal(body.model, "mock-model", "fallback row must not shadow the LLM report");
+    assert.equal(body.source, "llm");
+    assert.match(body.markdown, /Genuine LLM narration/);
+    // Fallback-only signal: the fallback row is served, marked as such.
+    const fallbackOnly = await generateFieldReport(db, ids.DEAD, DEFAULT_CONFIG, null);
+    assert.equal(fallbackOnly.source, "deterministic-fallback");
+    const res2 = await fetch(`${base}/api/signals/${ids.DEAD}/report`);
+    const body2 = (await res2.json()) as { model: string; source: string };
+    assert.equal(body2.model, "deterministic-markdown/1.0");
+    assert.equal(body2.source, "deterministic-fallback");
+  } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("web: index page, 404s, and read-only enforcement", async () => {
   const { dir, db } = setupTwoPools();
   const { server, base } = await startServer(db);

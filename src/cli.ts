@@ -13,10 +13,11 @@ import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 import { generateFieldReport, resolveLlmProvider } from "./llm.js";
+import { evaluatePendingOutcomes } from "./evaluate.js";
 import { serveAtlas } from "./web.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.1.0 (full MVP: phases 1-4 + 5 + 6 + 7)";
+const VERSION = "market-atlas 1.2.0 (audit-fix: H1/H2 + all MEDIUMs, engine/eval 1.1.0)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; }
 
@@ -208,29 +209,14 @@ async function main(): Promise<void> {
       break;
     }
     case "evaluate": {
-      const signals = listSignals(db, 500);
       const now = Math.floor(Date.now() / 1000);
-      const results: { signalId: number; windowDays: number; label: string }[] = [];
-      for (const s of signals) {
-        for (const w of config.evaluationWindowsDays) {
-          if (now < s.detected_at + w * 86400) continue; // window not yet elapsed
-          const existing = getOutcomes(db, s.id).find((o) => o.evaluation_window_days === w);
-          if (existing) continue;
-          const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = 'day' AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
-            .all(s.pool_id, s.detected_at, s.detected_at + w * 86400) as unknown as CandleRow[];
-          const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
-            .all(s.pool_id, s.detected_at, s.detected_at + w * 86400) as unknown as SnapshotRow[];
-          const ev = JSON.parse(s.evidence_json) as unknown as { feature: { volume: number } };
-          const out = evaluateOutcome(s.detected_at, ev.feature.volume, candles, snaps, w, config);
-          upsertOutcome(db, { signal_id: s.id, evaluation_window_days: w, evaluated_at: utcNow(), outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics), evaluation_version: config.evaluationVersion });
-          results.push({ signalId: s.id, windowDays: w, label: out.label });
-        }
-      }
+      const results = evaluatePendingOutcomes(db, config, now);
+      const reevaluated = results.filter((r) => r.reevaluated).length;
       const stats = patternStats(results.map((r) => r.label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
-      emit(flags, { evaluated: results, stats },
+      emit(flags, { evaluated: results, reevaluated, stats },
         results.length === 0
-          ? "Nothing to evaluate: no signal has a fully elapsed 7-day or 14-day window without an outcome yet."
-          : `Evaluated ${results.length} outcome window(s):\n` + results.map((r) => `  signal #${r.signalId} · ${r.windowDays}d → ${r.label}`).join("\n") +
+          ? "Nothing to evaluate: no signal has a fully elapsed 7-day or 14-day window without a current-version outcome yet."
+          : `Evaluated ${results.length} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + results.map((r) => `  signal #${r.signalId} · ${r.windowDays}d → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
             `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}`);
       break;
     }

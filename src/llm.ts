@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AtlasConfig } from "./config.js";
 import { getOutcomes, getPoolById, getSignalById, utcNow } from "./db.js";
-import { patternStats } from "./engine.js";
+import { patternStats, WILSON_Z } from "./engine.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 
@@ -51,6 +51,10 @@ export interface LlmPayload {
   historicalMatches: { date: string; poolAddress: string; similarity: number; outcome7d: string | null; outcome14d: string | null; explanation: string }[];
   outcomes: { windowDays: number; label: string; reason: string }[];
   patternStats: ReturnType<typeof patternStats>;
+  /** Wilson confidence level: the "95%" in "Wilson 95% confidence interval"
+   * is a methodology constant (z = 1.96), stated here so a report citing it
+   * is repeating a payload fact, not inventing a number. */
+  confidence: { levelPct: number; z: number };
   context: { poolsTracked: number; signalsTotal: number; candlesForPool: number };
   limitations: string[];
 }
@@ -115,11 +119,12 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
       return { windowDays: o.evaluation_window_days, label: o.outcome_label, reason: m.reason };
     }),
     patternStats: stats,
+    confidence: { levelPct: 95, z: WILSON_Z },
     context: { poolsTracked, signalsTotal, candlesForPool },
     limitations: [
       "Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event.",
       "A high historical survival rate is not a prediction guarantee; sample sizes are small and the market regime may differ.",
-      "Survival thresholds are absolute (survivalMinVolumeUsd $500, survivalMinLiquidityUsd $1000) — at the volumes in this dataset the floor is easily cleared, so a SURVIVED outcome here discriminates weakly. This is a known limitation, pending the end audit; do not hide it.",
+      "Survival requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes.",
       "Daily resolution only; intraday structure is invisible.",
     ],
   };
@@ -151,23 +156,81 @@ export function buildLlmPrompt(payload: LlmPayload): { system: string; user: str
 /* Validation — the LLM's text is checked against the payload numbers. */
 /* ------------------------------------------------------------------ */
 
-function collectAllowedNumbers(payload: LlmPayload): { numbers: number[]; dates: Set<string> } {
-  const numbers: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 95, 100, 1.96, 2025, 2026];
+/**
+ * Numbers the report may use, grouped by what they may describe.
+ * M2 fix: NOTHING is allowed unless it is traceable to the payload. There is
+ * no blanket seed (the old [0..20, 95, 100, 1.96, 2025, 2026] let any small
+ * fabricated number pass). A number is allowed only as a value that appears
+ * in the payload, or as a derivation the validator itself computes from
+ * payload values (rate -> percent, rounding to <=3 decimals).
+ *
+ * - `any`: every payload number (+ rate*100 expansions + numbers embedded in
+ *   payload strings, e.g. "$500" in a limitation note). Bare numbers with no
+ *   unit must match this list.
+ * - `accelerations`: volume/vlr acceleration only — a number followed by "x"
+ *   must match one of these (so "7x" fails even though 7 is a payload
+ *   windowDays value: 7 is not an acceleration).
+ * - `dayValues`: baselineCandles / evaluation windowDays — "N days" must match.
+ * - `counts`: poolsTracked / signalsTotal / candlesForPool — "N pools" etc.
+ * - `percents`: rates*100 + pct fields + the Wilson level — "N%" must match.
+ */
+interface AllowedNumbers {
+  any: number[];
+  accelerations: number[];
+  dayValues: number[];
+  counts: { pools: number; signals: number; candles: number };
+  percents: number[];
+}
+
+function collectAllowedNumbers(payload: LlmPayload): { numbers: AllowedNumbers; dates: Set<string> } {
+  const any: number[] = [];
+  const percents: number[] = [];
   const dates = new Set<string>();
+  const rateToPct = (v: number): void => { if (v >= 0 && v <= 1) { any.push(v * 100); percents.push(v * 100); } };
   const walk = (v: unknown): void => {
     if (typeof v === "number" && Number.isFinite(v)) {
-      numbers.push(v);
-      if (v >= 0 && v <= 1) numbers.push(v * 100); // rates may be written as percentages
+      any.push(v);
+      rateToPct(v);
     } else if (typeof v === "string") {
       if (/^\d{4}-\d{2}-\d{2}$/.test(v)) dates.add(v);
       // Numbers embedded in payload strings (e.g. "$500" in a limitation note)
       // are payload facts too — a report repeating them is not inventing numbers.
-      for (const m of v.matchAll(/\$?\d[\d,]*(\.\d+)?/g)) numbers.push(Number(m[0].replace(/[$,]/g, "")));
+      for (const m of v.matchAll(/\$?\d[\d,]*(\.\d+)?%?/g)) {
+        const n = Number(m[0].replace(/[$,%]/g, ""));
+        if (Number.isFinite(n)) { any.push(n); if (m[0].endsWith("%")) percents.push(n); }
+      }
     } else if (Array.isArray(v)) v.forEach(walk);
     else if (v && typeof v === "object") Object.values(v).forEach(walk);
   };
   walk(payload);
-  return { numbers, dates };
+  const accelerations = [payload.observed.volumeAcceleration, payload.observed.vlrAcceleration]
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const dayValues = [
+    payload.observed.baselineCandles,
+    ...payload.outcomes.map((o) => o.windowDays),
+  ];
+  const counts = {
+    pools: payload.context.poolsTracked,
+    signals: payload.context.signalsTotal,
+    candles: payload.context.candlesForPool,
+  };
+  // Percent-only fields: price change / volatility are already percentages,
+  // and the Wilson level (95) is a methodology constant carried in the payload.
+  percents.push(payload.observed.dailyPriceChangePct ?? NaN, payload.observed.volatilityPct ?? NaN, payload.confidence.levelPct);
+  rateToPct(payload.observed.completeness);
+  rateToPct(payload.observed.thresholds.minCompleteness);
+  if (payload.patternStats.survivalRate !== null) rateToPct(payload.patternStats.survivalRate);
+  if (payload.patternStats.wilson95) { rateToPct(payload.patternStats.wilson95.lower); rateToPct(payload.patternStats.wilson95.upper); }
+  return {
+    numbers: {
+      any: any.filter((n) => Number.isFinite(n)),
+      accelerations,
+      dayValues,
+      counts,
+      percents: percents.filter((n) => Number.isFinite(n)),
+    },
+    dates,
+  };
 }
 
 function numberAllowed(n: number, allowed: number[]): boolean {
@@ -180,22 +243,62 @@ function numberAllowed(n: number, allowed: number[]): boolean {
   return false;
 }
 
+/** The six required sections, as Markdown headings, in the documented order. */
+const SECTION_HEADINGS: { key: string; pattern: RegExp }[] = [
+  { key: "summary", pattern: /investigation\s+summary/i },
+  { key: "observed", pattern: /what\s+was\s+observed/i },
+  { key: "historical", pattern: /historical\s+comparisons/i },
+  { key: "after", pattern: /what\s+happened\s+after\s+similar\s+events/i },
+  { key: "evidence", pattern: /evidence/i },
+  { key: "uncertaint", pattern: /uncertaint/i },
+];
+
+/** Heading-based section check (M5): narrative prose never satisfies a section. */
+function checkSections(text: string): string[] {
+  const issues: string[] = [];
+  const headings: string[] = [];
+  for (const line of text.split("\n")) {
+    const m = /^#{1,6}\s+(.*)$/.exec(line.trim());
+    if (m) headings.push(m[1]);
+  }
+  let cursor = 0;
+  for (const s of SECTION_HEADINGS) {
+    let found = -1;
+    for (let i = cursor; i < headings.length; i++) {
+      if (s.pattern.test(headings[i])) { found = i; break; }
+    }
+    if (found === -1) issues.push(`missing section containing "${s.key}"`);
+    else cursor = found + 1;
+  }
+  return issues;
+}
+
 const NEGATED_CLAIM_WORDS = ["accumulat", "buying pressure", "selling pressure", "predict"];
 const NEGATIONS = ["not", "no", "never", "cannot", "can't", "neither", "nothing"];
+
+/** BUY/SELL advice patterns (M3). Trigger-word patterns may use long/short;
+ * bare verdict patterns only buy/sell, so "long run" prose is not flagged. */
+const BUY_SELL_PATTERNS: RegExp[] = [
+  /\brecommend(?:s|ed|ation)?\s*:?\s+(to\s+)?(buy\w*|sell\w*|long|short)\b/i,
+  /\bverdict\s*:?\s+(buy|sell|long|short)\b/i,
+  /\brating\s*:?\s*(buy|sell|long|short)\b/i,
+  /\bshould (buy|sell)\b/i,
+  /\bconsider (buying|selling)\b/i,
+  /\b(is|was)\s+(a|an|the)\s+(buy|sell)\b/i,
+  /\b(buy|sell)\s+now\b/i,
+  /\btime to (buy|sell)\b/i,
+  /\b(outlook|call)\s*:?\s+(buy|sell|long|short)\b/i,
+];
 
 /** Returns a list of validation problems; empty means the text passed. */
 export function validateLlmReport(text: string, payload: LlmPayload): string[] {
   const issues: string[] = [];
   if (!text || text.trim().length < 200) issues.push("report too short to be a Field Report");
   if (!text.includes(`Signal #${payload.signal.id}`)) issues.push(`report does not cite Signal #${payload.signal.id}`);
-  for (const section of ["summary", "observed", "historical", "after", "evidence", "uncertaint"]) {
-    if (!text.toLowerCase().includes(section)) issues.push(`missing section containing "${section}"`);
-  }
-  // Recommendation / trading advice.
-  if (/\brecommend(?:s|ed|ation)?\s+(to\s+)?(buy\w*|sell\w*|long|short)\b/i.test(text)
-    || /\bshould (buy|sell)\b/i.test(text)
-    || /\bconsider (buying|selling)\b/i.test(text)
-    || /rating:\s*(buy|sell)/i.test(text)) {
+  // Sections must be Markdown headings in the documented order (M5).
+  issues.push(...checkSections(text));
+  // Recommendation / trading advice (M3): trigger-word and bare verdicts.
+  if (BUY_SELL_PATTERNS.some((re) => re.test(text))) {
     issues.push("report contains a BUY/SELL recommendation");
   }
   // Negation-aware check for forbidden claims (accumulation, pressure, prediction).
@@ -208,18 +311,37 @@ export function validateLlmReport(text: string, payload: LlmPayload): string[] {
       }
     }
   }
-  // Numeric contradiction: every number in the text must be traceable to the payload.
+  // Numeric contradiction (M2): every number must be traceable to the payload,
+  // and unit-qualified numbers must match the payload value for that unit.
   const { numbers: allowed, dates } = collectAllowedNumbers(payload);
   let stripped = text.replace(/\d{4}-\d{2}-\d{2}/g, (d) => {
     if (!dates.has(d)) issues.push(`date ${d} is not in the payload`);
     return " ";
   });
   stripped = stripped.replace(/signal #\d+/gi, " ");
-  const found = stripped.match(/-?\$?\d[\d,]*(\.\d+)?/g) ?? [];
-  for (const raw of found) {
+  // Markdown heading ordinals ("## 1. Investigation Summary") are structure,
+  // not facts — strip them before the numeric scan.
+  stripped = stripped.replace(/^#{1,6}\s+\d+\.\s*/gm, "## ");
+  const numRe = /-?\$?\d[\d,]*(\.\d+)?/g;
+  for (const m of stripped.matchAll(numRe)) {
+    const raw = m[0];
     const n = Number(raw.replace(/[$,]/g, ""));
     if (!Number.isFinite(n)) continue;
-    if (!numberAllowed(n, allowed)) issues.push(`number ${raw} is not in the payload data`);
+    const after = stripped.slice(m.index + raw.length, m.index + raw.length + 12);
+    let list: number[];
+    let unit = "bare";
+    if (after.startsWith("%")) { list = allowed.percents; unit = "%"; }
+    else if (/^x\b/i.test(after)) { list = allowed.accelerations; unit = "x"; }
+    else if (/^-\s*days?\b/i.test(after) || /^\s+days?\b/i.test(after)) { list = allowed.dayValues; unit = "days"; }
+    else if (/^\s+pools?\b/i.test(after)) { list = [allowed.counts.pools]; unit = "pools"; }
+    else if (/^\s+signals?\b/i.test(after)) { list = [allowed.counts.signals]; unit = "signals"; }
+    else if (/^\s+candles?\b/i.test(after)) { list = [allowed.counts.candles]; unit = "candles"; }
+    else if (/^\s+windows?\b/i.test(after)) { list = allowed.dayValues; unit = "windows"; }
+    else { list = allowed.any; }
+    if (!numberAllowed(n, list)) {
+      const shown = unit === "bare" ? raw : unit === "x" ? `${raw}x` : unit === "%" ? `${raw}%` : `${raw} ${unit}`;
+      issues.push(`number ${shown} is not in the payload data`);
+    }
     if (issues.length > 25) break;
   }
   return issues.slice(0, 25);

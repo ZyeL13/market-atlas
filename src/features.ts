@@ -30,15 +30,22 @@ export function priceChangePct(open: number, close: number): number | null {
   return ((close - open) / open) * 100;
 }
 
-/** Expected daily candles between first and last timestamps (inclusive) — gaps are missing data. */
+/** Expected daily candles in the calendar window ending at the candle at
+ * `upToIndex` (event day + `lookbackDays` prior days = `lookbackDays + 1`
+ * calendar days, inclusive) — gaps are missing data, never zero-filled.
+ * Candles before the window start do not count toward completeness. */
 export function completenessRatio(candles: CandleRow[], upToIndex: number, lookbackDays: number): number {
   if (upToIndex < 0) return 0;
-  const start = Math.max(0, upToIndex - lookbackDays);
-  const window = candles.slice(start, upToIndex + 1);
-  if (window.length === 0) return 0;
-  const expected = Math.round((window[window.length - 1].timestamp - window[0].timestamp) / 86400) + 1;
+  const end = candles[upToIndex].timestamp;
+  const start = end - lookbackDays * 86400;
+  const expected = lookbackDays + 1;
   if (expected <= 0) return 1;
-  return Math.min(1, window.length / expected);
+  let present = 0;
+  for (let i = upToIndex; i >= 0; i--) {
+    if (candles[i].timestamp < start) break;
+    present++;
+  }
+  return Math.min(1, present / expected);
 }
 
 export function computeFeatures(

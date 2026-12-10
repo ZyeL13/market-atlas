@@ -168,6 +168,9 @@ export function openDb(config: AtlasConfig): DatabaseSync {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
+  // A second writer waits (up to this timeout) instead of failing instantly
+  // with "database is locked" (M6). Default 5000ms, via config.dbBusyTimeoutMs.
+  db.exec(`PRAGMA busy_timeout = ${config.dbBusyTimeoutMs};`);
   db.exec(MIGRATION_001);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row) {
@@ -249,17 +252,28 @@ export function snapshotAtOrBefore(db: DatabaseSync, poolId: number, ts: number)
     .get(poolId, ts) as SnapshotRow | undefined;
 }
 
+/**
+ * Insert a signal, or refresh its stored evidence when it already exists.
+ * Re-running detection (e.g. after an engine fix) recomputes the evidence
+ * instead of silently keeping the stale row: the row keeps its id, but
+ * baseline/observed/price/evidence/engine_version are overwritten with the
+ * newly computed values. This is what makes `atlas excavate` a safe
+ * re-excavation after an engine-version change.
+ */
 export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id">): number {
-  const r = db.prepare(`INSERT OR IGNORE INTO signals
+  db.prepare(`INSERT INTO signals
     (pool_id, signal_type, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pool_id, signal_type, detected_at) DO UPDATE SET
+      baseline_value = excluded.baseline_value,
+      observed_value = excluded.observed_value,
+      price_change_pct = excluded.price_change_pct,
+      evidence_json = excluded.evidence_json,
+      engine_version = excluded.engine_version`)
     .run(s.pool_id, s.signal_type, s.detected_at, s.baseline_value, s.observed_value, s.price_change_pct, s.evidence_json, s.engine_version, s.created_at);
-  if (r.changes === 0) {
-    const existing = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND detected_at = ?")
-      .get(s.pool_id, s.signal_type, s.detected_at) as unknown as { id: number };
-    return existing.id;
-  }
-  return Number(r.lastInsertRowid);
+  const row = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND detected_at = ?")
+    .get(s.pool_id, s.signal_type, s.detected_at) as unknown as { id: number };
+  return row.id;
 }
 
 export function getSignalById(db: DatabaseSync, id: number): SignalRow | undefined {

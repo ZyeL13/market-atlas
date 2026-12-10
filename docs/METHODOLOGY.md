@@ -12,7 +12,7 @@ Computed in `src/features.ts`, oldest-first:
 - **Volume acceleration** = current volume / volume baseline. Null when the baseline is 0 or missing.
 - **VLR** = daily volume / observed liquidity, **only when a liquidity snapshot with timestamp ≤ the candle's timestamp exists**. Snapshots are point-in-time: a snapshot recorded today is never used for a candle from last month. No snapshot ⇒ VLR is null, never estimated.
 - **VLR baseline / VLR acceleration**: same rule applied per prior candle (each prior candle uses the snapshot valid at *its* time).
-- **Data completeness** = candles present / candles expected over the lookback window (gaps count as missing; missing candles are never zero-filled).
+- **Data completeness** = candles present / candles expected over the **14-day calendar window ending at the candle** (event day + 14 prior days = 15 calendar days inclusive). Gaps count as missing; missing candles are never zero-filled; candles before the window start do not count. (v1.1.0 sliced the last 15 candles by index and derived the expected count from their span, which under-counted completeness when the history was gapped — fixed in v1.2.0, audit H2.)
 
 ## Signal: UNUSUAL_TURNOVER
 
@@ -22,7 +22,7 @@ A candle is a signal when **all** of these hold (thresholds from `atlas.config.j
 2. Volume acceleration ≥ `volumeAccelMultiplier` (default 3x).
 3. |daily price change| < `priceChangeCapPct` (default 10%).
 4. Data completeness ≥ `minCompleteness` (default 0.8).
-5. VLR acceleration ≥ `vlrMultiplier` (default 3x) **only when VLR data exists**; when it does not, this check is recorded as skipped (`vlrPass: null`), never as a pass or a fail.
+5. VLR acceleration ≥ `vlrMultiplier` (default 3x) **when VLR data exists**; when it does not, this check is recorded as skipped (`vlrPass: null`), never as a pass or a fail. **The VLR check gates the signal**: `vlrPass === false` blocks it (v1.2.0, audit H1 — in v1.1.0 the check was computed and stored but never applied to the gate).
 
 The signal means *unusual turnover*: volume far above its recent baseline while the price barely moved. It is **not** accumulation, **not** buying pressure, and says nothing about buyer/seller dominance — OHLCV alone cannot show that. The exact inputs, thresholds, baseline, and per-check results are stored in `signals.evidence_json`.
 
@@ -35,10 +35,10 @@ For a target event, every other stored signal is a candidate, except the target 
 Evaluated only once a window has fully elapsed. Rules, in order:
 
 1. **INCONCLUSIVE** — fewer than `minCompleteness` of the expected candles are present in the window. Missing data is never classified as failure.
-2. **DEAD_END** — mean daily volume in the window < `survivalMinVolumeUsd` (activity collapsed), *or* the latest observed liquidity in the window < `survivalMinLiquidityUsd`.
+2. **DEAD_END** — mean daily volume in the window < `survivalMinVolumeUsd` (activity collapsed), *or* mean daily volume < `survivalRelativeVolumePct`% of the event-day volume (activity collapsed relative to the event, even if it cleared the absolute floor — v1.2.0, audit M-SURV), *or* the latest observed liquidity in the window < `survivalMinLiquidityUsd`. The mean must clear BOTH volume thresholds.
 3. **SURVIVED** — otherwise. If no liquidity observations exist in the window, survival is judged on activity only and the reason says so. A price rise alone never produces SURVIVED: price is not an input to this evaluation at all.
 
-Each window is stored separately (`outcomes` table). Evaluations use only candles/snapshots with timestamps in (event, event + window] — never data from before the event as evidence about its future.
+Each window is stored separately (`outcomes` table) with its `evaluation_version`. Evaluations use only candles/snapshots with timestamps in (event, event + window] — never data from before the event as evidence about its future. **Re-evaluation:** `atlas evaluate` recomputes an outcome whose stored `evaluation_version` differs from the configured one, and leaves current-version outcomes untouched — so a rule change (e.g. atlas-eval/1.1.0) is applied to already-evaluated signals on the next run instead of being silently skipped (v1.2.0, L3 mechanism). Re-running detection (`atlas excavate`) likewise refreshes a stored signal's evidence in place (same id) instead of keeping the stale row.
 
 ## Pattern statistics
 
@@ -46,19 +46,19 @@ Counts of SURVIVED / DEAD_END / INCONCLUSIVE, survival rate computed on **conclu
 
 ## Evidence replay
 
-`atlas replay <signal-id>` re-runs detection using only rows with timestamp ≤ the signal's `detected_at` (point-in-time cutoff). Historical matches are restricted to events strictly before the cutoff, and a match's outcome is shown only if its full evaluation window had elapsed by the cutoff ("not yet known at detection time" otherwise). Tests inject a huge future candle and assert the replay is byte-identical.
+`atlas replay <signal-id>` re-runs detection using only rows with timestamp ≤ the signal's `detected_at` (point-in-time cutoff). Historical matches are restricted to events strictly before the cutoff, with the same 14-day overlap exclusion as `compare` (same-pool signals within 14 days of the target are excluded — v1.2.0, audit M4), and a match's outcome is shown only if its full evaluation window had elapsed by the cutoff ("not yet known at detection time" otherwise). Tests inject a huge future candle and assert the replay is byte-identical.
 
 ## LLM synthesis (Phase 5)
 
-The LLM is a narrative layer only, never the analytical authority. It receives the compact payload described in `docs/API.md` (aggregates and stored outcomes — never raw candles), narrates the six-section Field Report, and its text is validated against the payload: every number must be traceable to the payload, all six sections must be present, the signal ID must be cited, and BUY/SELL recommendations, accumulation claims, and predictions are rejected. Confidence (survival rate, Wilson CI) is computed deterministically by the engine and passed in; the LLM may explain it but cannot change it. Any provider error or validation failure falls back to the deterministic Markdown report, and the fallback reason is recorded in the `reports` table. The system is fully operational with no LLM key configured.
+The LLM is a narrative layer only, never the analytical authority. It receives the compact payload described in `docs/API.md` (aggregates and stored outcomes — never raw candles), narrates the six-section Field Report, and its text is validated against the payload: every number must be traceable to the payload (a number is allowed only as a payload value or a derivation the validator computes from payload values; unit-qualified numbers must match the payload value for that unit — "7x" fails even though 7 is a payload window value, because 7 is not an acceleration), all six sections must be present **as Markdown headings in the documented order** (narrative prose containing "after" never satisfies a section), the signal ID must be cited, and BUY/SELL recommendations (including bare verdicts such as "Recommendation: BUY", "Verdict: SELL", "This is a buy."), accumulation claims, and predictions are rejected. Confidence (survival rate, Wilson CI) is computed deterministically by the engine and passed in; the LLM may explain it but cannot change it. Any provider error or validation failure falls back to the deterministic Markdown report, and the fallback reason is recorded in the `reports` table. The system is fully operational with no LLM key configured.
 
 ## Web interface (Phase 7)
 
-`atlas serve` exposes stored data read-only (see `docs/API.md`). The dashboard shows overview totals, survival statistics, recent investigations, and per-signal detail (metrics, evidence timeline, matches, outcomes, Field Report). It runs no calculations of its own: counts are database reads and matches reuse the CLI's shared matching path.
+`atlas serve` exposes stored data read-only (see `docs/API.md`). The dashboard shows overview totals, survival statistics, recent investigations, and per-signal detail (metrics, evidence timeline, matches, outcomes, Field Report). It runs no calculations of its own: counts are database reads and matches reuse the CLI's shared matching path. The report endpoint serves the latest **LLM** (non-fallback) report when one exists and falls back to the latest deterministic row only when no LLM report exists — so a no-key `--llm` fallback can never shadow a validated live LLM report (v1.2.0, audit W1).
 
-## Known limitations (2026-12-10)
+## Known limitations (2026-12-10, updated for v1.2.0)
 
-- **Absolute survival floor — pending end audit.** `survivalMinVolumeUsd` ($500) is absolute, not relative to the pool's own scale. In the live run the detected pools trade $10k–$800k/day, so all 10 evaluated windows came out SURVIVED. The outcomes are correct under the stated rule, but the rule barely discriminates at this scale. A relative rule (e.g. mean volume ≥ 10% of event-day volume, or ≥ 10% of the 14-day baseline) is the recommended next revision — deliberately not applied retroactively to the recorded outcomes, and deliberately NOT changed during the full-MVP build either: per the user's explicit decision (10 Dec 2026, "finish the MVP, audit at the end"), the threshold fix is reserved for the end audit. No outcome-evaluation rule was retuned and the DB was not re-evaluated under a new rule in v1.1.0.
+- **Relative survival rule — applied in v1.2.0.** `survivalMinVolumeUsd` ($500) is now a secondary minimum alongside the relative rule (mean window volume ≥ 10% of event-day volume, `survivalRelativeVolumePct`). The live run's 10 windows were re-evaluated under atlas-eval/1.1.0 and all remain SURVIVED (post-event means ran 15.6–77.7% of event-day volume; closest margin: signal #1, 14d, 15.6% vs the 10% bar), so the stricter rule did not flip any recorded outcome. The $1000 liquidity rule is unchanged.
 - **VLR is null for all historical signals** until the operator accumulates daily liquidity snapshots by running `atlas ingest` over time. This is a data-availability fact, not a bug.
 - **Small match population.** 5 live signals means pattern matching has few candidates; similarity scores are honest but low-information until the database grows.
 - **Daily resolution only.** Intraday structure (e.g. a spike inside one day) is invisible.

@@ -1,17 +1,39 @@
-# Test Report — Market Atlas full MVP (v1.1.0)
+# Test Report — Market Atlas audit-fix (v1.2.0)
 
 Date: 2026-12-10. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js` (Node built-in test runner, no test framework dependency).
 
-## Result: 38 tests, 38 pass, 0 fail
+## Result: 78 tests, 78 pass, 0 fail
 
 | Suite | Tests | What is covered |
 |---|---|---|
-| `tests/features.test.ts` | 7 | price-change (incl. zero-open → null), mean, baseline excludes current candle, zero baseline → null acceleration, VLR null without snapshot, VLR point-in-time snapshot rule, completeness with gaps |
-| `tests/engine.test.ts` | 10 | signal triggers on spike; no trigger when price move > 10%; no signal with < 14 prior candles; determinism (identical JSON twice); similarity = 1 for identical vectors; missing-data outcome = INCONCLUSIVE; collapsed activity = DEAD_END; sustained activity = SURVIVED; price rise alone never SURVIVED; liquidity below minimum = DEAD_END; Wilson interval properties + pattern stats |
+| `tests/features.test.ts` | 10 | price-change (incl. zero-open → null), mean, baseline excludes current candle, zero baseline → null acceleration, VLR null without snapshot, VLR point-in-time snapshot rule, completeness with gaps, **H2: calendar-window completeness (audit worked examples 14/15 and 11/15), full window 1.0, single candle 1/15** |
+| `tests/engine.test.ts` | 14 | signal triggers on spike; no trigger when price move > 10%; no signal with < 14 prior candles; determinism (identical JSON twice); **H1: VLR accel 1.5x blocks, 4x passes, no-snapshot (null) passes**; **M-SURV: relative rule (mean $2k vs event $100k → DEAD_END; 15% → SURVIVED; at-threshold → SURVIVED; event volume 0 → relative rule vacuous)**; similarity = 1 for identical vectors; missing-data outcome = INCONCLUSIVE; collapsed activity = DEAD_END; sustained activity = SURVIVED; price rise alone never SURVIVED; liquidity below minimum = DEAD_END; Wilson interval properties + pattern stats |
+| `tests/config.test.ts` (new, M1) | 9 | defaults validate (incl. `survivalRelativeVolumePct: 10`, engine/eval 1.1.0, `dbBusyTimeoutMs: 5000`); valid override loads; out-of-range multipliers / `minCompleteness` / `baselineDays` / money floors / `survivalRelativeVolumePct` / `evaluationWindowsDays` / `scanPerPage` / `minRequestIntervalMs` fail loudly; null/wrong-type values fail, never coerce |
 | `tests/db-gecko.test.ts` | 5 | duplicate candle ingestion ignored; pool upsert dedupes; signal insert idempotent; raw responses stored; OHLCV normalization (malformed/inconsistent rows skipped, newest-first → oldest-first) + real nested `data.attributes` shape regression test; pool validation + name splitting |
-| `tests/replay-pipeline.test.ts` | 3 | replay reproduces signal from cutoff data; **look-ahead guard** — injecting a huge future candle leaves the replay byte-identical; full pipeline (detect → evaluate 7d/14d → report) with no BUY/SELL recommendation |
-| `tests/llm.test.ts` (new, Phase 5) | 9 | payload compact + no raw candles + under 12,000-char cap; faithful text passes validation; fabricated number (9.99x) caught; BUY recommendation / accumulation claim / missing section / missing signal citation caught; negative payload numbers pass (regression from the live run); mock OpenAI-compatible server — success, retry after 500, 50ms timeout, empty reply; provider resolution (no key → null, key → provider, default model gpt-6-luna); no-provider generation → deterministic fallback stored with fallback model; mock-provider faithful text → stored as LLM report (model + prompt version), fabricated text → fallback with validation issues |
-| `tests/web.test.ts` (new, Phase 7) | 4 | overview counts match the stored DB exactly (2 pools, 2 signals, 4 outcomes, 120 candles, survival 2/2, rate 0.5); signal detail returns stored evidence verbatim + stored DEAD_END outcomes + replay reproduced; **read-through proof** — editing a stored outcome label changes the overview API response (API reads the DB, does not recompute); index page 200 HTML, unknown signal 404, POST 405, unknown route 404, `/api/status` |
+| `tests/db.test.ts` (new, M6 + L3) | 3 | **busy_timeout: second writer waits ~200ms instead of failing instantly**; busy_timeout is 5000ms by default; **insertSignal upsert refreshes stored evidence, keeps the id** |
+| `tests/replay-pipeline.test.ts` | 4 | replay reproduces signal from cutoff data; **look-ahead guard** — injecting a huge future candle leaves the replay byte-identical; full pipeline (detect → evaluate 7d/14d → report) with no BUY/SELL recommendation; **M4: same-pool signal within 14 days excluded from replay exactly like compare (day-30 excluded, day-20 and other-pool day-32 kept)** |
+| `tests/evaluate.test.ts` (new, L3) | 4 | unevaluated elapsed windows evaluated, unelapsed skipped, idempotent re-run; **current-version outcome left untouched**; **old-version outcome recomputed under the current rules (M-SURV flip: SURVIVED → DEAD_END)**; re-excavation keeps the signal id |
+| `tests/llm.test.ts` | 12 | payload compact + no raw candles + under 12,000-char cap; faithful text passes validation; fabricated number (9.99x) caught; BUY recommendation / accumulation claim / missing section / missing signal citation caught; negative payload numbers pass (regression from the live run); **M2: fabricated "7x", "12 pools", "9 days" caught; genuine payload numbers pass**; **M3: bare verdicts ("Recommendation: BUY", "Verdict: SELL", "This is a buy.", "Rating: BUY", "Verdict: long", "Buy now") caught; "long run" prose not flagged**; **M5: five headings + narrative "after" flagged; out-of-order headings flagged**; mock OpenAI-compatible server — success, retry after 500, 50ms timeout, empty reply; provider resolution (no key → null, key → provider, default model gpt-6-luna); no-provider generation → deterministic fallback stored with fallback model; mock-provider faithful text → stored as LLM report (model + prompt version), fabricated text → fallback with validation issues |
+| `tests/web.test.ts` | 5 | overview counts match the stored DB exactly (2 pools, 2 signals, 4 outcomes, 120 candles, survival 2/2, rate 0.5); signal detail returns stored evidence verbatim + stored DEAD_END outcomes + replay reproduced; **W1: report endpoint serves the latest LLM report, not a newer fallback row; fallback-only case serves the fallback, marked as such**; **read-through proof** — editing a stored outcome label changes the overview API response (API reads the DB, does not recompute); index page 200 HTML, unknown signal 404, POST 405, unknown route 404, `/api/status` |
+| `tests/gecko-client.test.ts` (new, F1) | 6 | 2xx response persisted to `raw_responses` + `data/raw`; **404 error body NOT persisted**; **oversized Content-Length rejected before reading**; **chunked oversized body aborts cleanly past the 10 MB cap, nothing persisted**; **normalizeOhlcv caps at 1000 rows, most recent kept**; **retention prunes `data/raw` to 200 files and `raw_responses` to 1000 rows** |
+| `tests/scripts.test.ts` (new, M7 + M-DEMO) | 6 | **load-fixture refuses without ATLAS_DB; loads into a fixture path; refuses a non-empty non-fixture DB (live DB untouched); allows an empty/new non-fixture path**; **rebuild-db-from-raw reproduces the live DB from shipped `data/raw` (8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, signal #1 2026-10-24, all SURVIVED); second run without --force refuses, with --force is idempotent; rebuild refuses without ATLAS_DB** |
+
+Correction to the v1.1.0 report: it said "38 tests". The runner counts **37** test cases in the v1.1.0 tree (10 engine + 6 features + 9 llm + 3 replay + 4 web + 5 db-gecko). v1.2.0 adds 41 new tests (9 config + 3 db + 4 evaluate + 6 gecko-client + 6 scripts + 4 engine + 4 features + 3 llm + 1 replay + 1 web), for 78 total.
+
+## Audit-fix verification (v1.2.0, 2026-12-10)
+
+### Re-excavation + re-evaluation of the live DB (M-SURV)
+
+Pre-fix state was snapshotted before any fix (`/tmp/atlas-prefix-state.txt`, plus a full DB backup). After the fixes, `atlas excavate` was re-run on the 5 pools with ≥ 15 candles and `atlas evaluate` re-ran all 10 windows:
+
+- **Signals: unchanged — 5 signals, same ids, same dates, same volumes.** Evidence (features, checks, thresholds, baseline/observed/price values) is byte-identical to the pre-fix rows for all 5 signals; only `engine_version` moved `atlas-engine/1.0.0` → `atlas-engine/1.1.0`. (H1 cannot change live signals — VLR is null for all of them; H2 cannot remove signals for daily-spaced histories, and the live histories are daily-spaced, so no new signals appeared either.)
+- **Outcomes: unchanged labels — 10/10 SURVIVED**, now under `atlas-eval/1.1.0` (all 10 windows re-evaluated, reported as such by the CLI). The audit predicted signal #1's outcomes would be unchanged; verified for all 5 signals. Post-event means ran 15.6–77.7% of event-day volume (closest margin: signal #1, 14d, 15.6% vs the 10% bar), so the relative rule bites in principle but flips nothing here. Stored metrics now carry `relativeVolumeThresholdUsd` and the reason cites both thresholds (e.g. signal #1 7d: mean $170,406.15 vs 10% of $878,953.88 = $87,895.39).
+- Reports (8, incl. the live LLM report id 5) and `raw_responses` (51) were untouched by the re-run. `examples/` evidence files were not changed — the fixed engine did not change the live signal set.
+
+### Demo from a clean clone (M-DEMO)
+
+- `scripts/rebuild-db-from-raw.mjs` was run against a scratch DB: **8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes** — identical to the live DB, including signal ids 1–5, evidence values, and per-pool candle counts. (Skipped: 17 error-body files — 6 pool-detail, 8 OHLCV, 3 new-pools, all 429s.)
+- `npm run demo` was verified from a fresh copy of the tree (copied without `data/*.db` and without `node_modules`, then `npm ci` + `npm run demo`): the live DB rebuilds from shipped `data/raw/*.json` and the demo runs end-to-end, **exit 0** (status → excavate → compare → evaluate → replay → `report 1 --llm` fallback → web serve smoke → fixture DEAD_END path). See [DEMO.md](DEMO.md).
 
 ## Live verification (2026-12-10)
 
@@ -35,13 +57,12 @@ Date: 2026-12-10. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.t
 ## Not tested / out of scope
 
 - Hourly candles — client method exists, CLI does not use it.
-- Behaviour under sustained 429s from GeckoTerminal (backoff is implemented and unit-adjacent, but no live rate-limit episode occurred during testing).
-- Survival-threshold revision — deliberately not built, reserved for the end audit (see `docs/METHODOLOGY.md`).
+- Behaviour under sustained 429s from GeckoTerminal (backoff is implemented and unit-adjacent, but no live rate-limit episode occurred during testing). **Correction (v1.2.0): this line was wrong.** A live rate-limit episode DID occur during the 2026-12-10 live run: **17× HTTP 429 responses** were received and preserved (6 pool-detail, 8 OHLCV, 3 new-pools — all with error_code 429 in `data/raw/` and in `raw_responses`, 17 of 51 rows). The client retried with backoff and the run completed; the v1.1.0 client also persisted those error bodies, which v1.2.0 no longer does (audit F1).
 ## Live smoke test — MVP core (real GeckoTerminal API, 2026-12-10, unchanged)
 
 - `atlas init`, `atlas scan --limit 8`: 40 pools discovered, 5 filtered, 8 ingested, **565 daily candles**, 14 snapshots, 51 raw responses stored. Two pools had 183 candles each (6-month cap); three trending pools had only 2 candles (young-pool limitation, as predicted in Phase 0).
 - `atlas excavate` on the 5 pools with ≥ 15 candles: **5 UNUSUAL_TURNOVER signals** (e.g. signal #1: 2026-10-24, volume $878,953.88 vs $204,393.79 baseline, 4.30x, price change −0.03%).
-- `atlas evaluate`: **10/10 outcome windows evaluated, all SURVIVED** (see the absolute-threshold limitation in METHODOLOGY.md — the $500 floor is trivially cleared at these volumes).
+- `atlas evaluate`: **10/10 outcome windows evaluated, all SURVIVED** (re-evaluated under atlas-eval/1.1.0 in v1.2.0; see the audit-fix section above — the relative rule did not flip any outcome).
 - `atlas compare 1`: 4 matches, similarities 0.33–0.55, each with a written explanation; VLR excluded as missing, not imputed.
 - `atlas replay 1`: **reproduced: YES**; matches/outcomes correctly restricted to what was knowable at the 2026-10-24 cutoff.
 - `atlas report 1` and `atlas export 1`: written to `examples/` (Markdown + JSON).

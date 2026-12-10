@@ -12,6 +12,13 @@ echo "Discover -> Excavate -> Compare -> Evaluate -> Report. No LLM, no trading,
 npm run build >/dev/null 2>&1
 $ATLAS version
 
+# M-DEMO: the live DB is gitignored, so a fresh clone has none. Rebuild it
+# from the shipped data/raw/*.json files (no live API calls) when missing/empty.
+if [ ! -s data/market-atlas.db ]; then
+  echo "Live database missing — rebuilding from shipped data/raw/*.json (no live API calls)..."
+  ATLAS_DB=data/market-atlas.db node scripts/rebuild-db-from-raw.mjs
+fi
+
 echo
 echo "=== 0:30-1:00  Scan / ingest (stored live run; re-running is idempotent) ==="
 $ATLAS status

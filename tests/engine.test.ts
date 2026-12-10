@@ -41,6 +41,54 @@ test("signal detection is deterministic: same input => identical output", () => 
   assert.equal(a, b);
 });
 
+test("signal detection: VLR acceleration below the multiplier BLOCKS the signal (audit H1)", () => {
+  // 16 daily candles, baseline volume 1000, spike day 15: volume 5000 (5x),
+  // price +2% (inside the cap), completeness 1.0. Liquidity jumps at the
+  // event so VLR acceleration is only 1.5x (< vlrMultiplier 3).
+  const base = FIXTURE_START_TS;
+  const candles: CandleRow[] = Array.from({ length: 16 }, (_, i) => ({
+    id: i + 1, pool_id: 1, timeframe: "day", timestamp: base + i * DAY,
+    open: 1, high: 1.03, low: 0.99, close: i === 15 ? 1.02 : 1.01,
+    volume: i === 15 ? 5000 : 1000, source: "test", ingested_at: "",
+  }));
+  const snaps = [
+    { id: 1, pool_id: 1, timestamp: base, liquidity_usd: 10000, volume_24h: null, price_usd: null, source: "test", ingested_at: "" },
+    // vlrAccel = (5000/L1) / (1000/10000) = 1.5  =>  L1 = 5*10000/1.5
+    { id: 2, pool_id: 1, timestamp: base + 15 * DAY, liquidity_usd: 50000 / 1.5, volume_24h: null, price_usd: null, source: "test", ingested_at: "" },
+  ];
+  const signals = detectSignals("FIXTURE", candles, snaps, DEFAULT_CONFIG);
+  assert.equal(signals.length, 0);
+});
+
+test("signal detection: VLR acceleration above the multiplier lets the signal through (audit H1)", () => {
+  const base = FIXTURE_START_TS;
+  const candles: CandleRow[] = Array.from({ length: 16 }, (_, i) => ({
+    id: i + 1, pool_id: 1, timeframe: "day", timestamp: base + i * DAY,
+    open: 1, high: 1.03, low: 0.99, close: i === 15 ? 1.02 : 1.01,
+    volume: i === 15 ? 5000 : 1000, source: "test", ingested_at: "",
+  }));
+  const snaps = [
+    { id: 1, pool_id: 1, timestamp: base, liquidity_usd: 10000, volume_24h: null, price_usd: null, source: "test", ingested_at: "" },
+    // vlrAccel = (5000/L1) / (1000/10000) = 4  =>  L1 = 5*10000/4 = 12500
+    { id: 2, pool_id: 1, timestamp: base + 15 * DAY, liquidity_usd: 12500, volume_24h: null, price_usd: null, source: "test", ingested_at: "" },
+  ];
+  const signals = detectSignals("FIXTURE", candles, snaps, DEFAULT_CONFIG);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].evidence.checks.vlrPass, true);
+});
+
+test("signal detection: no liquidity data (vlrPass null) still emits the signal (audit H1)", () => {
+  const base = FIXTURE_START_TS;
+  const candles: CandleRow[] = Array.from({ length: 16 }, (_, i) => ({
+    id: i + 1, pool_id: 1, timeframe: "day", timestamp: base + i * DAY,
+    open: 1, high: 1.03, low: 0.99, close: i === 15 ? 1.02 : 1.01,
+    volume: i === 15 ? 5000 : 1000, source: "test", ingested_at: "",
+  }));
+  const signals = detectSignals("FIXTURE", candles, [], DEFAULT_CONFIG);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].evidence.checks.vlrPass, null);
+});
+
 test("pattern matching: identical feature vectors score similarity 1; missing features excluded, not imputed", () => {
   const candles = candlesFromFixture({ startTs: FIXTURE_START_TS, days: 60, baseVolume: 1000, spikeDay: 30, spikeMultiplier: 5, postVolume: 1200, postPriceDrift: 0, seed: 42 });
   const feats = computeFeatures(candles, [], 14);
@@ -63,6 +111,27 @@ test("outcomes: collapsed activity is DEAD_END; sustained activity is SURVIVED",
   const mk = (vol: number): CandleRow[] => Array.from({ length: 7 }, (_, i) => ({ id: i, pool_id: 1, timeframe: "day", timestamp: eventTs + (i + 1) * DAY, open: 1, high: 1, low: 1, close: 1, volume: vol, source: "test", ingested_at: "" }));
   assert.equal(evaluateOutcome(eventTs, 5000, mk(10), [], 7, DEFAULT_CONFIG).label, "DEAD_END");
   assert.equal(evaluateOutcome(eventTs, 5000, mk(2000), [], 7, DEFAULT_CONFIG).label, "SURVIVED");
+});
+
+test("outcomes: relative survival rule — mean volume must clear 10% of the event-day volume (M-SURV)", () => {
+  const eventTs = FIXTURE_START_TS + 30 * DAY;
+  const mk = (vol: number): CandleRow[] => Array.from({ length: 7 }, (_, i) => ({ id: i, pool_id: 1, timeframe: "day", timestamp: eventTs + (i + 1) * DAY, open: 1, high: 1, low: 1, close: 1, volume: vol, source: "test", ingested_at: "" }));
+  // Event day $100k, post-event mean $2k: clears the $500 absolute floor but
+  // is only 2% of the event day -> DEAD_END under the relative rule (was
+  // SURVIVED under the absolute-only rule).
+  const collapsed = evaluateOutcome(eventTs, 100000, mk(2000), [], 7, DEFAULT_CONFIG);
+  assert.equal(collapsed.label, "DEAD_END");
+  assert.match(collapsed.metrics.reason, /10% of the event-day volume/);
+  assert.equal(collapsed.metrics.relativeVolumeThresholdUsd, 10000);
+  // Mean $15k = 15% of the event day -> SURVIVED.
+  assert.equal(evaluateOutcome(eventTs, 100000, mk(15000), [], 7, DEFAULT_CONFIG).label, "SURVIVED");
+  // Exactly at the 10% threshold -> SURVIVED (rule is "below threshold fails").
+  assert.equal(evaluateOutcome(eventTs, 100000, mk(10000), [], 7, DEFAULT_CONFIG).label, "SURVIVED");
+  // Event-day volume <= 0: relative rule is vacuous, absolute floor still applies.
+  const zeroEvent = evaluateOutcome(eventTs, 0, mk(2000), [], 7, DEFAULT_CONFIG);
+  assert.equal(zeroEvent.label, "SURVIVED");
+  assert.equal(zeroEvent.metrics.relativeVolumeThresholdUsd, null);
+  assert.equal(evaluateOutcome(eventTs, 0, mk(10), [], 7, DEFAULT_CONFIG).label, "DEAD_END");
 });
 
 test("outcomes: a price rise alone never makes SURVIVED (evaluation ignores price)", () => {

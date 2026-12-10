@@ -34,9 +34,10 @@ export interface DetectedSignal {
 /**
  * UNUSUAL_TURNOVER: volume acceleration >= multiplier AND |price change| < cap
  * AND completeness gate met AND >= baselineDays prior candles.
- * VLR is a corroborating check only when valid liquidity exists at/before the
- * event; its absence never blocks the signal and is recorded, not hidden.
- * This signal means unusual turnover, NOT accumulation and NOT buying pressure.
+ * VLR gates the signal when valid liquidity data exists at/before the event
+ * (vlrPass === false blocks it); when no VLR data exists (vlrPass === null)
+ * the check is skipped, never failed. This signal means unusual turnover,
+ * NOT accumulation and NOT buying pressure.
  */
 export function detectSignals(
   poolAddress: string,
@@ -54,7 +55,7 @@ export function detectSignals(
     const priceChangePass = Math.abs(f.priceChangePct) < config.priceChangeCapPct;
     const completenessPass = f.completeness >= config.minCompleteness;
     const baselinePass = f.baselineCount >= config.baselineDays;
-    if (!volumeAccelPass || !priceChangePass || !completenessPass || !baselinePass) continue;
+    if (!volumeAccelPass || vlrPass === false || !priceChangePass || !completenessPass || !baselinePass) continue;
     const evidence: SignalEvidence = {
       signalType: "UNUSUAL_TURNOVER",
       detectedAt: f.timestamp,
@@ -196,6 +197,10 @@ export interface OutcomeEvaluation {
     completeness: number;
     meanVolumeUsd: number | null;
     eventVolumeUsd: number;
+    /** Mean volume must clear BOTH the absolute floor and this relative
+     * threshold (survivalRelativeVolumePct % of the event-day volume).
+     * Null when the event-day volume is <= 0 (relative rule vacuous). */
+    relativeVolumeThresholdUsd: number | null;
     latestLiquidityUsd: number | null;
     liquidityObservations: number;
     reason: string;
@@ -206,6 +211,9 @@ export interface OutcomeEvaluation {
  * Explicit rules (see docs/METHODOLOGY.md):
  * - completeness < minCompleteness -> INCONCLUSIVE (missing data is never DEAD_END)
  * - mean volume in window < survivalMinVolumeUsd -> DEAD_END (activity collapsed)
+ * - mean volume in window < survivalRelativeVolumePct% of the event-day volume -> DEAD_END
+ *   (the absolute floor alone barely discriminates: a pool can "survive" on
+ *   $500/day after a $900k event day. The mean must clear BOTH thresholds.)
  * - liquidity observed in window and latest < survivalMinLiquidityUsd -> DEAD_END
  * - otherwise SURVIVED (on activity + liquidity where observed; a price rise alone never suffices)
  * - liquidity absent entirely -> evaluated on volume only, noted in reason.
@@ -222,6 +230,7 @@ export function evaluateOutcome(
   const observed = candlesAfter.length;
   const completeness = expected > 0 ? observed / expected : 0;
   const meanVolume = observed > 0 ? candlesAfter.reduce((a, c) => a + c.volume, 0) / observed : null;
+  const relativeThreshold = eventVolume > 0 ? (eventVolume * config.survivalRelativeVolumePct) / 100 : null;
   const latestLiquidity = snapshotsAfter.length > 0
     ? snapshotsAfter[snapshotsAfter.length - 1].liquidity_usd
     : null;
@@ -233,20 +242,27 @@ export function evaluateOutcome(
   } else if (meanVolume !== null && meanVolume < config.survivalMinVolumeUsd) {
     label = "DEAD_END";
     reason = `Mean daily volume $${meanVolume.toFixed(2)} over ${windowDays}d is below the survival minimum $${config.survivalMinVolumeUsd} — trading activity collapsed after the event.`;
+  } else if (relativeThreshold !== null && meanVolume !== null && meanVolume < relativeThreshold) {
+    label = "DEAD_END";
+    reason = `Mean daily volume $${meanVolume.toFixed(2)} over ${windowDays}d is below ${config.survivalRelativeVolumePct}% of the event-day volume $${eventVolume.toFixed(2)} ($${relativeThreshold.toFixed(2)}) — activity collapsed relative to the event day, even though it cleared the $${config.survivalMinVolumeUsd} absolute floor.`;
   } else if (latestLiquidity !== null && latestLiquidity < config.survivalMinLiquidityUsd) {
     label = "DEAD_END";
     reason = `Latest observed liquidity $${latestLiquidity.toFixed(2)} in the ${windowDays}d window is below the survival minimum $${config.survivalMinLiquidityUsd}.`;
   } else {
     label = "SURVIVED";
+    const relNote = relativeThreshold !== null
+      ? ` and ${config.survivalRelativeVolumePct}% of the event-day volume ($${relativeThreshold.toFixed(2)})`
+      : "";
     reason = snapshotsAfter.length === 0
-      ? `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd}; no liquidity observations exist in the window, so survival is judged on activity only.`
-      : `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd} and latest liquidity $${latestLiquidity?.toFixed(2)} stayed above $${config.survivalMinLiquidityUsd}.`;
+      ? `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd}${relNote}; no liquidity observations exist in the window, so survival is judged on activity only.`
+      : `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd}${relNote} and latest liquidity $${latestLiquidity?.toFixed(2)} stayed above $${config.survivalMinLiquidityUsd}.`;
   }
   return {
     label,
     metrics: {
       windowDays, candlesExpected: expected, candlesObserved: observed, completeness,
       meanVolumeUsd: meanVolume, eventVolumeUsd: eventVolume,
+      relativeVolumeThresholdUsd: relativeThreshold,
       latestLiquidityUsd: latestLiquidity, liquidityObservations: snapshotsAfter.length, reason,
     },
   };
@@ -268,7 +284,9 @@ export interface PatternStats {
 }
 
 /** Wilson score interval (95%, z=1.96) for a binomial proportion. */
-export function wilsonInterval(successes: number, n: number, z = 1.96): { lower: number; upper: number } | null {
+export const WILSON_Z = 1.96;
+
+export function wilsonInterval(successes: number, n: number, z = WILSON_Z): { lower: number; upper: number } | null {
   if (n <= 0) return null;
   const p = successes / n;
   const denom = 1 + (z * z) / n;
