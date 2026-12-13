@@ -11,8 +11,9 @@ Auth: **none** — public keyless API. No key is used or stored. (A CoinGecko Pr
 | `GET /networks/solana/new_pools?page=N` | Discovery — newly created pools |
 | `GET /networks/solana/pools/{address}?include=base_token,quote_token,dex` | Pool metadata + current `reserve_in_usd` snapshot |
 | `GET /networks/solana/pools/{address}/ohlcv/day?aggregate=1&limit=1000&currency=usd` | Daily OHLCV backfill |
+| `GET /networks/solana/pools/{address}/ohlcv/hour?aggregate=1&limit=1000&currency=usd` | Hourly OHLCV backfill (v1.3.0) |
 
-Hourly OHLCV (`/ohlcv/hour`) is implemented in the client (`hourlyOhlcv`) but not wired into the CLI in this MVP.
+Hourly OHLCV (`/ohlcv/hour`, client `hourlyOhlcv`) is wired into the CLI since v1.3.0 via `--timeframe hour` (verified live 2026-12-12: 5,221 hourly candles across the 8 live pools, 5 pools at the 1000-candle cap).
 
 ## Response shapes (do not assume — these were verified against live responses)
 
@@ -30,13 +31,13 @@ Hourly OHLCV (`/ohlcv/hour`) is implemented in the client (`hourlyOhlcv`) but no
 ## Web API (Phase 7, `src/web.ts` + `web/index.html`)
 
 - `atlas serve [--port N] [--host H]` (default `http://127.0.0.1:3000`) runs a built-in Node HTTP server with a static single-page frontend (`web/index.html`, no build step, no framework). Read-only: only GET routes; POST/anything else returns 405.
-- `GET /` — dashboard HTML. `GET /api/overview` — stored totals (`dbStats`), survival stats from stored outcomes, recent signals. `GET /api/signals/<id>` — stored signal + evidence verbatim, stored outcomes, historical matches via the shared `buildCandidates` + `matchPatterns` path (the same code `atlas compare` uses), replay reproduction flag. `GET /api/signals/<id>/report` — the latest stored **LLM** report when one exists, else the latest deterministic row, or the deterministic report generated on demand if none is stored. The response marks the source (`"llm"` or `"deterministic-fallback"`). `GET /api/status` — DB stats + engine/evaluation versions.
+- `GET /` — dashboard HTML. `GET /api/overview` — stored totals (`dbStats`), per-timeframe candle/signal counts (`byTimeframe`), survival stats from stored outcomes, recent signals (each with its `timeframe`). `GET /api/signals/<id>` — stored signal (incl. `timeframe`) + evidence verbatim, stored outcomes, historical matches via the shared `buildCandidates` + `matchPatterns` path (the same code `atlas compare` uses, restricted to the signal's timeframe), replay reproduction flag. `GET /api/signals/<id>/report` — the latest stored **LLM** report when one exists, else the latest deterministic row, or the deterministic report generated on demand if none is stored. The response marks the source (`"llm"` or `"deterministic-fallback"`). `GET /api/status` — DB stats + `byTimeframe` counts + engine/evaluation versions.
 - The UI computes nothing of its own: overview counts are `dbStats`/`listSignals` reads, and a test proves the API reflects a directly edited stored outcome (read-through, not recomputation).
 
 ## What the API does NOT provide
 
 - **Historical liquidity.** OHLCV carries no liquidity field. Only the current `reserve_in_usd` is available, captured as a `snapshots` row at ingest time. See `docs/METHODOLOGY.md` for how VLR handles this.
-- OHLCV history beyond ~6 months (1000 daily candles max per call).
+- OHLCV history beyond ~6 months daily / ~41 days hourly (1000 candles max per call either way).
 
 ## Rate limits and client behaviour (`src/gecko.ts`)
 
@@ -46,15 +47,22 @@ Hourly OHLCV (`/ohlcv/hour`) is implemented in the client (`hourlyOhlcv`) but no
 - **Caps (v1.2.0, audit F1):** a response body is capped at 10 MB (`MAX_RESPONSE_BYTES`, via Content-Length pre-check plus abort-on-overflow streaming — an oversized body fails cleanly, is not retried, and is not persisted); OHLCV rows are capped at 1000 per response (`MAX_OHLCV_ROWS`, the API max — the most recent rows are kept); raw retention is capped at the newest 200 files in `data/raw/` and the newest 1000 rows in `raw_responses` (older entries are pruned on each successful persist).
 - `scan` dedupes by pool address across trending + new lists, then filters: reserve below `minLiquidityUsd` (or unverifiable — null reserve is excluded, not assumed), above `maxLiquidityUsd` when set, younger than `minAgeDays` when set. Ingestion is incremental: `INSERT OR IGNORE` on the (pool, timeframe, timestamp) unique constraint, so re-running a scan/ingest only adds new candles.
 
-## Configuration validation (`src/config.ts`, v1.2.0, audit M1)
+## CLI `--timeframe` flag (v1.3.0)
 
-`loadConfig` validates the merged config and throws (the CLI exits non-zero with a clear message) on: `volumeAccelMultiplier` / `vlrMultiplier` / `priceChangeCapPct` ≤ 0; `minCompleteness` outside (0, 1]; `baselineDays` / `minCandles` / `scanPages` / `scanPerPage` not positive integers; `minLiquidityUsd` / `survivalMin*` / `minAgeDays` / `minRequestIntervalMs` / `requestTimeoutMs` / `dbBusyTimeoutMs` < 0; `survivalRelativeVolumePct` outside [0, 100]; `evaluationWindowsDays` empty or containing non-positive integers. Null and wrong-type values fail — they are never coerced.
+`scan`, `ingest`, `excavate`, `evaluate` accept `--timeframe day|hour` (default `day`; `--timeframe=hour` also works). `status --timeframe hour` filters the latest-signals list and always prints the per-timeframe breakdown. `compare`/`export` use the signal's own timeframe — passing a mismatched `--timeframe` is a loud error; `replay`/`report` read the timeframe from the signal row. Any other value (e.g. `--timeframe week`) exits non-zero with `invalid --timeframe value`. Hourly parameters: baseline 168 periods, evaluation windows [24, 72] periods, minCandles 169 (config `timeframes.hour`).
+
+## Configuration validation (`src/config.ts`, v1.2.0, audit M1; timeframes v1.3.0)
+
+`loadConfig` validates the merged config and throws (the CLI exits non-zero with a clear message) on: `volumeAccelMultiplier` / `vlrMultiplier` / `priceChangeCapPct` ≤ 0; `minCompleteness` outside (0, 1]; `baselineDays` / `minCandles` / `scanPages` / `scanPerPage` not positive integers; `minLiquidityUsd` / `survivalMin*` / `minAgeDays` / `minRequestIntervalMs` / `requestTimeoutMs` / `dbBusyTimeoutMs` < 0; `survivalRelativeVolumePct` outside [0, 100]; `evaluationWindowsDays` empty or containing non-positive integers; `timeframes` containing keys other than `day`/`hour`, per-timeframe `baselinePeriods`/`minCandles` not positive integers, `minCandles < baselinePeriods + 1`, empty/non-positive `evaluationWindowsPeriods`, or legacy daily fields disagreeing with `timeframes.day`. Null and wrong-type values fail — they are never coerced.
 
 ## Demo rebuild (`scripts/rebuild-db-from-raw.mjs`, v1.2.0, audit M-DEMO)
 
-The live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. `npm run demo` rebuilds it from the shipped `data/raw/*.json` files when the DB is missing/empty — no live API calls. The script (`ATLAS_DB=<path> node scripts/rebuild-db-from-raw.mjs [--force]`) replays pool-detail files (one snapshot each, timestamped from the filename's ISO prefix), OHLCV files (mapped to pools by base-token mint), then re-runs detection (in candle-count-desc / address-asc order, reproducing live signal ids 1–5) and evaluation under the current rules. Error bodies (17× 429s in the shipped set) are skipped. Verified: the rebuilt DB matches the live DB exactly — 8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, identical evidence. See [DEMO.md](../DEMO.md).
+The live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. `npm run demo` rebuilds it from the shipped `data/raw/*.json` files when the DB is missing/empty — no live API calls. The script (`ATLAS_DB=<path> node scripts/rebuild-db-from-raw.mjs [--force]`) replays pool-detail files (one snapshot each, timestamped from the filename's ISO prefix), OHLCV files (mapped to pools by base-token mint), then re-runs detection (in candle-count-desc / address-asc order, reproducing live signal ids 1–5) and evaluation under the current rules. Error bodies (17× 429s in the shipped set) are skipped. OHLCV timeframe is inferred from candle spacing (3600s = hour, 86400s = day). Verified: the rebuilt DB matches the live DB exactly — 8 pools, 5,786 candles (565 daily + 5,221 hourly), 22 snapshots, 189 signals (5 daily + 184 hourly), identical daily evidence. See [DEMO.md](../DEMO.md).
 
-## Database behaviour notes (v1.2.0)
+## Database behaviour notes (v1.2.0, schema v2 in v1.3.0)
+
+- Schema v2 (migration 002, applied automatically by `openDb` when the v1 `signals` table lacks `timeframe`): `signals.timeframe` with unique (pool_id, signal_type, timeframe, detected_at); `outcomes.window_periods` (window in periods of the signal's timeframe; legacy `evaluation_window_days` kept with the same value). Existing rows and ids are preserved.
+- Daily outcomes stored under `atlas-eval/1.1.0` are rule-equivalent to `atlas-eval/1.2.0` (daily rules unchanged; 1.2.0 added hourly) and are not re-evaluated by `atlas evaluate` — no churn of recorded history.
 
 - `openDb` sets `PRAGMA busy_timeout = <dbBusyTimeoutMs>` (default 5000 ms), so a second writer waits instead of failing instantly with "database is locked" (audit M6).
 - `insertSignal` upserts: re-running detection refreshes a stored signal's evidence in place (same id) instead of keeping the stale row. `atlas evaluate` recomputes outcomes whose stored `evaluation_version` differs from the configured one (audit L3 mechanism).

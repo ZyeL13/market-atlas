@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 — 2026-12-12 (hourly-candle CLI support)
+
+- **Timeframe first-class** (`src/timeframe.ts`, new): exactly two timeframes, `day` (86400s) and `hour` (3600s). Every period-based parameter — baseline length, evaluation windows, overlap exclusion, completeness window — is expressed in periods of the signal's timeframe. Invalid timeframe values fail loudly everywhere (CLI flag, config, DB insert), never coerced. Daily detection/evaluation semantics are unchanged; evidence gains an additive `timeframe` field.
+- **Per-timeframe config** (`atlas.config.json` `timeframes`, validated M1-style): day = baseline 14 periods, windows [7, 14], minCandles 15 (exactly the pre-hourly values); hour = baseline 168 periods (7 days of hours), windows [24, 72] periods (1d/3d), minCandles 169. Rationale: hourly history caps at ~1000 candles/pool from the API, so a 336h baseline + 72h window would leave little excavation room; 168h balances depth vs coverage (see docs/METHODOLOGY.md). Legacy daily fields (`baselineDays`, `evaluationWindowsDays`, `minCandles`) remain as validated aliases of `timeframes.day` — disagreement fails loudly. Thresholds (volumeAccel 3x, VLR 3x, price cap 10%, completeness 0.8, survival $500 + 10% relative, liquidity $1000) apply to both timeframes.
+- **Schema migration 002** (`migrations/002_hourly_timeframe.sql`, applied automatically by `openDb`): `signals.timeframe` ('day'|'hour', existing rows backfilled 'day'), unique constraint rebuilt to (pool_id, signal_type, timeframe, detected_at) so an hourly signal at a day boundary cannot collide with a daily one; `outcomes.window_periods` (window in periods of the signal's timeframe, backfilled from `evaluation_window_days`, which is kept with the same value). All existing rows/ids preserved, incl. the live LLM report id 5.
+- **CLI `--timeframe day|hour`** on scan, ingest, excavate, evaluate (default day), status (per-timeframe breakdown; flag filters latest signals), compare/export (flag optional, must match the signal's own timeframe). `scan/ingest --timeframe hour` fetches hourly OHLCV (limit 1000) and stores `timeframe='hour'` candles + snapshot as usual. Excavate/compare/evaluate operate on one timeframe only — hourly and daily signals never mix in match candidates or overlap exclusion (overlap = baselinePeriods × periodSeconds). Replay/report read the timeframe from the signal row and work for hourly signals.
+- **Engine/eval versions** → `atlas-engine/1.2.0` / `atlas-eval/1.2.0` (new capability; daily semantics unchanged). Daily outcomes stored under atlas-eval/1.1.0 are rule-equivalent and are NOT re-evaluated/churned by the version bump (explicit equivalence in `src/evaluate.ts`, tested byte-identical). Completeness is the H2 calendar-window rule generalized to periods; the H1 VLR gate applies identically hourly; missing hourly data is INCONCLUSIVE, never DEAD_END.
+- **Web**: overview/status expose per-timeframe candle/signal counts; signal detail and recent signals carry the signal's timeframe. Read-only and W1 report-serving unchanged.
+- **Report formatting fix**: "VLR acceleration: n/a" — the stray `x` suffix on a null value ("n/ax") is gone.
+- **Live verification (2026-12-12, real API, ≥2.1s spacing)**: hourly ingest for the 8 live pools stored 5,221 hourly candles (5 pools × 1000; TWO 75, LDR 82, QEPE 64 — below the 169 minimum, excavation honestly skipped). Hourly excavation found **184 hourly signals** (Punch 60, TripleT 53, SI 37, mihao 18, CLAUDIA 16); hourly evaluation computed **345 outcome windows** (24h: 159 SURVIVED / 24 DEAD_END; 72h: 137 SURVIVED / 25 DEAD_END; survival 85.8% conclusive). Daily data verified byte-identical before/after (565 daily candles, 5 daily signals incl. evidence, 10 daily outcomes still stamped atlas-eval/1.1.0, reports intact); `atlas evaluate` (daily) correctly reported nothing to do. Thresholds were not tuned.
+- **Tests: 88/88 pass** (78 + 10 new in `tests/hourly.test.ts`: hourly completeness, hourly detection + VLR-blocked variant, migration 002 preservation + day-boundary coexistence, config/CLI timeframe validation, compare/replay timeframe isolation, daily-outcomes-untouched, hourly evaluation + INCONCLUSIVE-on-missing, n/a formatting). Three existing assertions updated for the version bump only (config defaults, evaluate stored-version, rebuild engine stamp).
+- Not pushed to GitHub — audit deferred until the remaining work is finished, per the user's decision.
+
 ## 1.2.0 — 2026-12-10 (audit-fix: v1.1.0 end audit, verdict REJECT → all HIGHs + all MEDIUMs fixed)
 
 - **H1 — VLR gate enforced** (`src/engine.ts`): `vlrPass === false` now blocks the signal; `vlrPass === null` (no VLR data) still skips the check. Regression tests: VLR accel 1.5x blocks, 4x passes, no-snapshot passes.
@@ -15,7 +28,7 @@
 - **W1 — report serving** (`src/web.ts`): `/api/signals/<id>/report` serves the latest LLM (non-fallback) report when one exists, falling back to the latest deterministic row only otherwise; response marks the source.
 - **L3 mechanism (enabling work for re-evaluation)**: `insertSignal` upserts (re-excavation refreshes stored evidence in place, same id); new `src/evaluate.ts` (`evaluatePendingOutcomes`) recomputes outcomes whose stored `evaluation_version` differs from the configured one; `atlas evaluate` reports re-evaluated windows.
 - **Docs/version**: `package.json` 1.2.0, `package-lock.json` regenerated (was stale at 1.0.0, audit F8); README test count fixed; TEST-REPORT's false "no live rate-limit episode" line corrected (17× 429 bodies were received and preserved during the 2026-12-10 live run); v1.1.0 "38 tests" corrected to 37 (the runner counts 37 test cases in that tree).
-- **Tests: 78/78 pass** (37 at v1.1.0 + 41 new regression tests, one per audit repro case). Not pushed to GitHub — the fixed tree stays local pending the user's decision on push / audit round 2.
+- **Tests: 78/78 pass** (37 at v1.1.0 + 41 new regression tests, one per audit repro case). Pushed to GitHub 2026-12-11 as commit `9cd63d7b` (97 files) on the user's "Push"; audit round 2 deferred.
 
 ## 1.1.0 — 2026-12-10 (full MVP: Phases 5 + 7 + 8 + 9)
 
@@ -43,4 +56,4 @@
 ## Unreleased / out of scope for this build
 
 - Survival-threshold revision (relative floor) — DONE in v1.2.0 (see above).
-- Hourly-candle CLI support.
+- Hourly-candle CLI support — DONE in v1.3.0 (see above).

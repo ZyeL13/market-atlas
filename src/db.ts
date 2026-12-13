@@ -2,8 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { AtlasConfig } from "./config.js";
+import { parseTimeframe, type Timeframe } from "./timeframe.js";
 
-export const SCHEMA_VERSION = 1;
+export type { Timeframe };
+export const SCHEMA_VERSION = 2;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -94,6 +96,65 @@ CREATE INDEX IF NOT EXISTS idx_signals_detected ON signals(detected_at);
 CREATE INDEX IF NOT EXISTS idx_outcomes_signal ON outcomes(signal_id);
 `;
 
+/**
+ * Migration 002 — hourly timeframe support (schema v2, v1.3.0).
+ * Canonical copy in migrations/002_hourly_timeframe.sql.
+ *
+ * - signals gains `timeframe` ('day' | 'hour', existing rows backfilled
+ *   'day') and the unique constraint becomes
+ *   (pool_id, signal_type, timeframe, detected_at) so an hourly signal at a
+ *   day boundary cannot collide with a daily signal.
+ * - outcomes gains `window_periods`: the evaluation window counted in
+ *   PERIODS of the signal's timeframe (7/14 for daily, 24/72 for hourly),
+ *   backfilled from evaluation_window_days. The legacy
+ *   evaluation_window_days column is kept (same value) for compatibility;
+ *   window_periods + the signal's timeframe is the unambiguous unit.
+ * Table rebuilds preserve every existing row and id.
+ */
+const MIGRATION_002 = `
+PRAGMA foreign_keys = OFF;
+BEGIN IMMEDIATE;
+CREATE TABLE signals_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  signal_type TEXT NOT NULL,
+  timeframe TEXT NOT NULL DEFAULT 'day' CHECK (timeframe IN ('day', 'hour')),
+  detected_at INTEGER NOT NULL,
+  baseline_value REAL,
+  observed_value REAL,
+  price_change_pct REAL,
+  evidence_json TEXT NOT NULL,
+  engine_version TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (pool_id, signal_type, timeframe, detected_at)
+);
+INSERT INTO signals_new (id, pool_id, signal_type, timeframe, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
+  SELECT id, pool_id, signal_type, 'day', detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at FROM signals;
+DROP TABLE signals;
+ALTER TABLE signals_new RENAME TO signals;
+CREATE TABLE outcomes_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  signal_id INTEGER NOT NULL REFERENCES signals(id),
+  evaluation_window_days INTEGER NOT NULL,
+  window_periods INTEGER NOT NULL,
+  evaluated_at TEXT NOT NULL,
+  outcome_label TEXT NOT NULL,
+  observed_metrics_json TEXT NOT NULL,
+  evaluation_version TEXT NOT NULL,
+  UNIQUE (signal_id, window_periods)
+);
+INSERT INTO outcomes_new (id, signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version)
+  SELECT id, signal_id, evaluation_window_days, evaluation_window_days, evaluated_at, outcome_label, observed_metrics_json, evaluation_version FROM outcomes;
+DROP TABLE outcomes;
+ALTER TABLE outcomes_new RENAME TO outcomes;
+CREATE INDEX IF NOT EXISTS idx_signals_pool_type ON signals(pool_id, signal_type);
+CREATE INDEX IF NOT EXISTS idx_signals_detected ON signals(detected_at);
+CREATE INDEX IF NOT EXISTS idx_signals_timeframe ON signals(timeframe, detected_at);
+CREATE INDEX IF NOT EXISTS idx_outcomes_signal ON outcomes(signal_id);
+COMMIT;
+PRAGMA foreign_keys = ON;
+`;
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -138,6 +199,7 @@ export interface SignalRow {
   id: number;
   pool_id: number;
   signal_type: string;
+  timeframe: Timeframe;
   detected_at: number;
   baseline_value: number | null;
   observed_value: number | null;
@@ -150,7 +212,10 @@ export interface SignalRow {
 export interface OutcomeRow {
   id: number;
   signal_id: number;
+  /** Legacy column, same value as window_periods (kept for compatibility). */
   evaluation_window_days: number;
+  /** Evaluation window in periods of the signal's timeframe (unambiguous unit). */
+  window_periods: number;
   evaluated_at: string;
   outcome_label: string;
   observed_metrics_json: string;
@@ -172,9 +237,17 @@ export function openDb(config: AtlasConfig): DatabaseSync {
   // with "database is locked" (M6). Default 5000ms, via config.dbBusyTimeoutMs.
   db.exec(`PRAGMA busy_timeout = ${config.dbBusyTimeoutMs};`);
   db.exec(MIGRATION_001);
+  // Migration 002 applies iff the v1 signals table lacks the timeframe column
+  // (fresh DBs get v1 from MIGRATION_001, then upgrade through the same path
+  // as existing live DBs, so both are exercised identically).
+  const signalCols = db.prepare("PRAGMA table_info(signals)").all() as unknown as { name: string }[];
+  if (!signalCols.some((c) => c.name === "timeframe")) {
+    db.exec(MIGRATION_002);
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
-  if (!row) {
-    db.prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
+  if (!row || row.version < SCHEMA_VERSION) {
+    db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
   }
   return db;
 }
@@ -260,19 +333,20 @@ export function snapshotAtOrBefore(db: DatabaseSync, poolId: number, ts: number)
  * newly computed values. This is what makes `atlas excavate` a safe
  * re-excavation after an engine-version change.
  */
-export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id">): number {
+export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id" | "timeframe"> & { timeframe?: Timeframe }): number {
+  const timeframe = parseTimeframe(s.timeframe ?? "day", "signal timeframe");
   db.prepare(`INSERT INTO signals
-    (pool_id, signal_type, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(pool_id, signal_type, detected_at) DO UPDATE SET
+    (pool_id, signal_type, timeframe, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pool_id, signal_type, timeframe, detected_at) DO UPDATE SET
       baseline_value = excluded.baseline_value,
       observed_value = excluded.observed_value,
       price_change_pct = excluded.price_change_pct,
       evidence_json = excluded.evidence_json,
       engine_version = excluded.engine_version`)
-    .run(s.pool_id, s.signal_type, s.detected_at, s.baseline_value, s.observed_value, s.price_change_pct, s.evidence_json, s.engine_version, s.created_at);
-  const row = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND detected_at = ?")
-    .get(s.pool_id, s.signal_type, s.detected_at) as unknown as { id: number };
+    .run(s.pool_id, s.signal_type, timeframe, s.detected_at, s.baseline_value, s.observed_value, s.price_change_pct, s.evidence_json, s.engine_version, s.created_at);
+  const row = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND timeframe = ? AND detected_at = ?")
+    .get(s.pool_id, s.signal_type, timeframe, s.detected_at) as unknown as { id: number };
   return row.id;
 }
 
@@ -280,22 +354,28 @@ export function getSignalById(db: DatabaseSync, id: number): SignalRow | undefin
   return db.prepare("SELECT * FROM signals WHERE id = ?").get(id) as SignalRow | undefined;
 }
 
-export function listSignals(db: DatabaseSync, limit = 50): SignalRow[] {
+export function listSignals(db: DatabaseSync, limit = 50, timeframe?: Timeframe): SignalRow[] {
+  if (timeframe !== undefined) {
+    return db.prepare("SELECT * FROM signals WHERE timeframe = ? ORDER BY detected_at DESC LIMIT ?")
+      .all(parseTimeframe(timeframe), limit) as unknown as SignalRow[];
+  }
   return db.prepare("SELECT * FROM signals ORDER BY detected_at DESC LIMIT ?").all(limit) as unknown as SignalRow[];
 }
 
-export function upsertOutcome(db: DatabaseSync, o: Omit<OutcomeRow, "id">): number {
-  const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, evaluated_at, outcome_label, observed_metrics_json, evaluation_version)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(signal_id, evaluation_window_days) DO UPDATE SET
+export function upsertOutcome(db: DatabaseSync, o: Omit<OutcomeRow, "id" | "window_periods"> & { window_periods?: number }): number {
+  const windowPeriods = o.window_periods ?? o.evaluation_window_days;
+  const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(signal_id, window_periods) DO UPDATE SET
+      evaluation_window_days = excluded.evaluation_window_days,
       evaluated_at = excluded.evaluated_at, outcome_label = excluded.outcome_label,
       observed_metrics_json = excluded.observed_metrics_json, evaluation_version = excluded.evaluation_version`)
-    .run(o.signal_id, o.evaluation_window_days, o.evaluated_at, o.outcome_label, o.observed_metrics_json, o.evaluation_version);
+    .run(o.signal_id, windowPeriods, windowPeriods, o.evaluated_at, o.outcome_label, o.observed_metrics_json, o.evaluation_version);
   return Number(r.lastInsertRowid);
 }
 
 export function getOutcomes(db: DatabaseSync, signalId: number): OutcomeRow[] {
-  return db.prepare("SELECT * FROM outcomes WHERE signal_id = ? ORDER BY evaluation_window_days ASC").all(signalId) as unknown as OutcomeRow[];
+  return db.prepare("SELECT * FROM outcomes WHERE signal_id = ? ORDER BY window_periods ASC").all(signalId) as unknown as OutcomeRow[];
 }
 
 export function storeRaw(db: DatabaseSync, kind: string, poolAddress: string | null, url: string, body: string): void {
@@ -309,4 +389,14 @@ export function dbStats(db: DatabaseSync): Record<string, number> {
     out[t] = (db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as unknown as { n: number }).n;
   }
   return out;
+}
+
+/** Candle/signal counts broken down by timeframe (status/overview). */
+export function dbStatsByTimeframe(db: DatabaseSync): { candles: Record<Timeframe, number>; signals: Record<Timeframe, number> } {
+  const count = (table: string, tf: Timeframe): number =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE timeframe = ?`).get(tf) as unknown as { n: number }).n;
+  return {
+    candles: { day: count("candles", "day"), hour: count("candles", "hour") },
+    signals: { day: count("signals", "day"), hour: count("signals", "hour") },
+  };
 }

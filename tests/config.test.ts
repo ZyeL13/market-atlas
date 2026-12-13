@@ -18,8 +18,8 @@ test("config: defaults load and validate", () => {
   const cfg = loadConfig(join(mkdtempSync(join(tmpdir(), "atlas-config-")), "missing.json"));
   assert.equal(cfg.volumeAccelMultiplier, DEFAULT_CONFIG.volumeAccelMultiplier);
   assert.equal(cfg.survivalRelativeVolumePct, 10);
-  assert.equal(cfg.engineVersion, "atlas-engine/1.1.0");
-  assert.equal(cfg.evaluationVersion, "atlas-eval/1.1.0");
+  assert.equal(cfg.engineVersion, "atlas-engine/1.2.0");
+  assert.equal(cfg.evaluationVersion, "atlas-eval/1.2.0");
   assert.equal(cfg.dbBusyTimeoutMs, 5000);
 });
 

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { AtlasConfig } from "./config.js";
+import { timeframeParams, type AtlasConfig } from "./config.js";
+import { parseTimeframe, windowLabel } from "./timeframe.js";
 import { getOutcomes, getPoolById, getSignalById } from "./db.js";
 import { patternStats } from "./engine.js";
 import { replaySignal } from "./replay.js";
@@ -21,26 +22,34 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   const outcomes = getOutcomes(db, signalId);
   const stats = patternStats(outcomes.map((o) => o.outcome_label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
   const f = evidence.feature;
-  const date = new Date(signal.detected_at * 1000).toISOString().slice(0, 10);
+  const tf = parseTimeframe(signal.timeframe, "signal timeframe");
+  const params = timeframeParams(config, tf);
+  const per = tf === "day" ? "daily" : "hourly";
+  const baselineLabel = tf === "day" ? `${params.baselinePeriods}-day` : `${params.baselinePeriods}-hour`;
+  const date = tf === "day"
+    ? new Date(signal.detected_at * 1000).toISOString().slice(0, 10)
+    : new Date(signal.detected_at * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
   const fmt = (x: number | null, digits = 2): string => (x === null ? "n/a" : x.toFixed(digits));
+  // "n/a", never "n/ax": the x suffix belongs to a real number only.
+  const fmtX = (x: number | null): string => (x === null ? "n/a" : `${x.toFixed(2)}x`);
   const lines: string[] = [];
   lines.push(`# Field Report — Signal #${signal.id} (${signal.signal_type})`);
   lines.push("");
-  lines.push(`Pool: ${pool?.pool_address ?? "?"} (${pool?.base_token_symbol ?? "?"} / ${pool?.quote_token_symbol ?? "?"}) · Network: ${pool?.network ?? "?"} · Event date: ${date} · Engine: ${signal.engine_version}`);
+  lines.push(`Pool: ${pool?.pool_address ?? "?"} (${pool?.base_token_symbol ?? "?"} / ${pool?.quote_token_symbol ?? "?"}) · Network: ${pool?.network ?? "?"} · Event date: ${date} · Timeframe: ${tf} · Engine: ${signal.engine_version}`);
   lines.push("");
   lines.push("## 1. Investigation Summary");
   lines.push("");
-  lines.push(`On ${date}, pool \`${pool?.pool_address}\` showed unusual turnover: daily volume $${f.volume.toFixed(2)} against a 14-day baseline of $${fmt(f.volumeBaseline)} (acceleration ${fmt(f.volumeAccel)}x), with a daily price change of ${fmt(f.priceChangePct)}%. ${evidence.interpretation}`);
+  lines.push(`On ${date}, pool \`${pool?.pool_address}\` showed unusual turnover: ${per} volume $${f.volume.toFixed(2)} against a ${baselineLabel} baseline of $${fmt(f.volumeBaseline)} (acceleration ${fmtX(f.volumeAccel)}), with ${tf === "day" ? "a daily" : "an hourly"} price change of ${fmt(f.priceChangePct)}%. ${evidence.interpretation}`);
   lines.push("");
   lines.push("## 2. What Was Observed");
   lines.push("");
-  lines.push(`- Daily volume: $${f.volume.toFixed(2)}`);
-  lines.push(`- 14-day rolling volume baseline (prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)`);
-  lines.push(`- Volume acceleration: ${fmt(f.volumeAccel)}x (threshold: ${config.volumeAccelMultiplier}x)`);
-  lines.push(`- Daily price change: ${fmt(f.priceChangePct)}% (threshold: |change| < ${config.priceChangeCapPct}%)`);
+  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} volume: $${f.volume.toFixed(2)}`);
+  lines.push(`- ${baselineLabel} rolling volume baseline (prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)`);
+  lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold: ${config.volumeAccelMultiplier}x)`);
+  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold: |change| < ${config.priceChangeCapPct}%)`);
   lines.push(`- Volatility (high-low)/open: ${fmt(f.volatilityPct)}%`);
   lines.push(`- VLR (volume/liquidity): ${fmt(f.vlr, 4)}${f.vlr === null ? " — no liquidity snapshot existed at or before the event" : ""}`);
-  lines.push(`- VLR acceleration: ${fmt(f.vlrAccel)}x (threshold: ${config.vlrMultiplier}x, only when liquidity data exists)`);
+  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold: ${config.vlrMultiplier}x, only when liquidity data exists)`);
   lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold: ${(config.minCompleteness * 100).toFixed(0)}%)`);
   lines.push(`- ${evidence.liquidityNote}`);
   lines.push("");
@@ -50,18 +59,19 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
     lines.push("No comparable historical events were available at detection time.");
   } else {
     for (const m of replay.matchesAtDetectionTime) {
-      lines.push(`- ${m.eventDate} · pool \`${m.poolAddress}\` · similarity ${m.similarity.toFixed(3)} · 7d outcome: ${m.outcome7d ?? "not yet known at detection time"} · 14d outcome: ${m.outcome14d ?? "not yet known at detection time"} — ${m.explanation}`);
+      const outcomeText = m.outcomes.map((o) => `${windowLabel(tf, o.windowPeriods)} outcome: ${o.label ?? "not yet known at detection time"}`).join(" · ");
+      lines.push(`- ${m.eventDate} · pool \`${m.poolAddress}\` · similarity ${m.similarity.toFixed(3)} · ${outcomeText} — ${m.explanation}`);
     }
   }
   lines.push("");
   lines.push("## 4. What Happened After Similar Events");
   lines.push("");
   if (outcomes.length === 0) {
-    lines.push("This signal has not been evaluated yet — run `atlas evaluate` once its 7-day and 14-day windows have elapsed.");
+    lines.push(`This signal has not been evaluated yet — run \`atlas evaluate\` once its ${params.evaluationWindowsPeriods.map((w) => windowLabel(tf, w)).join(" and ")} windows have elapsed.`);
   } else {
     for (const o of outcomes) {
       const m = JSON.parse(o.observed_metrics_json) as unknown as { reason: string; meanVolumeUsd: number | null; completeness: number };
-      lines.push(`- ${o.evaluation_window_days}-day window: **${o.outcome_label}** — ${m.reason}`);
+      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}** — ${m.reason}`);
     }
     lines.push("");
     lines.push(`Pattern statistics for this signal's own outcomes: ${stats.totalSamples} evaluated window(s), ${stats.survived} SURVIVED, ${stats.deadEnd} DEAD_END, ${stats.inconclusive} INCONCLUSIVE. ` +

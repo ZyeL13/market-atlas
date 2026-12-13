@@ -191,7 +191,7 @@ export class GeckoTerminalClient {
 
   private persistRaw(path: string, url: string, body: string): void {
     try {
-      const kind = path.includes("ohlcv") ? "ohlcv" : path.includes("trending") ? "trending_pools" : path.includes("new_pools") ? "new_pools" : "pool";
+      const kind = path.includes("ohlcv/hour") ? "ohlcv_hour" : path.includes("ohlcv") ? "ohlcv_day" : path.includes("trending") ? "trending_pools" : path.includes("new_pools") ? "new_pools" : "pool";
       if (this.db) {
         storeRaw(this.db, kind, null, url, body);
         // Prune raw_responses to the newest MAX_RAW_RESPONSES rows (F1).

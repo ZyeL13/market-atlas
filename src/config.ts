@@ -1,5 +1,25 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { PERIOD_SECONDS, parseTimeframe, type Timeframe } from "./timeframe.js";
+
+export type { Timeframe };
+
+/** Per-timeframe period parameters. All counts are in PERIODS of that
+ * timeframe (days for "day", hours for "hour"). */
+export interface TimeframeConfig {
+  /** Prior periods in the rolling baseline (day: 14, hour: 168 = 7 days). */
+  baselinePeriods: number;
+  /** Outcome evaluation windows in periods (day: [7, 14], hour: [24, 72]). */
+  evaluationWindowsPeriods: number[];
+  /** Minimum candles before excavation is attempted (baselinePeriods + 1). */
+  minCandles: number;
+}
+
+/** Resolved parameters for one timeframe, incl. period length in seconds. */
+export interface TimeframeParams extends TimeframeConfig {
+  timeframe: Timeframe;
+  periodSeconds: number;
+}
 
 export interface AtlasConfig {
   dbPath: string;
@@ -14,9 +34,13 @@ export interface AtlasConfig {
   minLiquidityUsd: number;
   maxLiquidityUsd: number | null;
   minAgeDays: number;
+  /** Legacy daily alias of timeframes.day.minCandles (kept in sync; validated). */
   minCandles: number;
   minCompleteness: number;
+  /** Legacy daily alias of timeframes.day.baselinePeriods (kept in sync; validated). */
   baselineDays: number;
+  /** Per-timeframe period parameters (day + hour). */
+  timeframes: Record<Timeframe, TimeframeConfig>;
   volumeAccelMultiplier: number;
   vlrMultiplier: number;
   priceChangeCapPct: number;
@@ -25,6 +49,7 @@ export interface AtlasConfig {
   /** Mean daily volume over the evaluation window must also be >= this % of
    * the event-day volume (relative survival rule, atlas-eval/1.1.0). */
   survivalRelativeVolumePct: number;
+  /** Legacy daily alias of timeframes.day.evaluationWindowsPeriods (kept in sync; validated). */
   evaluationWindowsDays: number[];
   engineVersion: string;
   evaluationVersion: string;
@@ -48,6 +73,13 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   minCandles: 15,
   minCompleteness: 0.8,
   baselineDays: 14,
+  timeframes: {
+    day: { baselinePeriods: 14, evaluationWindowsPeriods: [7, 14], minCandles: 15 },
+    // Hourly: 168h baseline (7 days of hours) + 24h/72h windows. The API caps
+    // hourly history at ~1000 candles/pool, so a 336h baseline + 72h window
+    // would leave little excavation room; 168h balances depth vs coverage.
+    hour: { baselinePeriods: 168, evaluationWindowsPeriods: [24, 72], minCandles: 169 },
+  },
   volumeAccelMultiplier: 3,
   vlrMultiplier: 3,
   priceChangeCapPct: 10,
@@ -55,8 +87,8 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.1.0",
-  evaluationVersion: "atlas-eval/1.1.0",
+  engineVersion: "atlas-engine/1.2.0",
+  evaluationVersion: "atlas-eval/1.2.0",
   dbBusyTimeoutMs: 5000,
 };
 
@@ -105,6 +137,32 @@ export function validateConfig(config: AtlasConfig): void {
   const mr = int("maxRetries", config.maxRetries);
   if (mr < 0) fail(`maxRetries must be a non-negative integer, got ${mr}`);
   nonNeg("dbBusyTimeoutMs", config.dbBusyTimeoutMs);
+  // Per-timeframe parameters: only "day"/"hour" may exist, each fully valid.
+  const tfs = config.timeframes as unknown;
+  if (typeof tfs !== "object" || tfs === null || Array.isArray(tfs)) fail(`timeframes must be an object with day/hour entries`);
+  for (const key of Object.keys(tfs as Record<string, unknown>)) {
+    if (key !== "day" && key !== "hour") fail(`timeframes.${key} is not a valid timeframe (expected "day" or "hour")`);
+  }
+  for (const tf of ["day", "hour"] as const) {
+    const tRaw = (tfs as Record<string, unknown>)[tf];
+    if (typeof tRaw !== "object" || tRaw === null) fail(`timeframes.${tf} must be an object`);
+    const t = tRaw as TimeframeConfig;
+    posInt(`timeframes.${tf}.baselinePeriods`, t.baselinePeriods);
+    posInt(`timeframes.${tf}.minCandles`, t.minCandles);
+    if (t.minCandles < t.baselinePeriods + 1)
+      fail(`timeframes.${tf}.minCandles must be >= baselinePeriods + 1 (${t.baselinePeriods + 1}), got ${t.minCandles}`);
+    if (!Array.isArray(t.evaluationWindowsPeriods) || t.evaluationWindowsPeriods.length === 0)
+      fail(`timeframes.${tf}.evaluationWindowsPeriods must be a non-empty array of positive integers, got ${JSON.stringify(t.evaluationWindowsPeriods)}`);
+    for (const w of t.evaluationWindowsPeriods) posInt(`timeframes.${tf}.evaluationWindowsPeriods entry`, w);
+  }
+  // Legacy daily aliases must agree with timeframes.day — one source of truth.
+  const day = config.timeframes.day;
+  if (day.baselinePeriods !== config.baselineDays)
+    fail(`baselineDays (${config.baselineDays}) disagrees with timeframes.day.baselinePeriods (${day.baselinePeriods})`);
+  if (day.minCandles !== config.minCandles)
+    fail(`minCandles (${config.minCandles}) disagrees with timeframes.day.minCandles (${day.minCandles})`);
+  if (JSON.stringify(day.evaluationWindowsPeriods) !== JSON.stringify(config.evaluationWindowsDays))
+    fail(`evaluationWindowsDays (${JSON.stringify(config.evaluationWindowsDays)}) disagrees with timeframes.day.evaluationWindowsPeriods (${JSON.stringify(day.evaluationWindowsPeriods)})`);
   if (typeof config.dbPath !== "string" || config.dbPath.length === 0) fail(`dbPath must be a non-empty string`);
   if (typeof config.rawDir !== "string" || config.rawDir.length === 0) fail(`rawDir must be a non-empty string`);
   if (typeof config.network !== "string" || config.network.length === 0) fail(`network must be a non-empty string`);
@@ -122,7 +180,40 @@ export function loadConfig(configPath?: string): AtlasConfig {
     return cfg;
   }
   const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<AtlasConfig>;
-  const cfg = { ...DEFAULT_CONFIG, ...raw };
+  const cfg: AtlasConfig = {
+    ...DEFAULT_CONFIG,
+    ...raw,
+    timeframes: {
+      day: { ...DEFAULT_CONFIG.timeframes.day, ...(raw.timeframes?.day ?? {}) },
+      hour: { ...DEFAULT_CONFIG.timeframes.hour, ...(raw.timeframes?.hour ?? {}) },
+      // Unknown timeframe keys survive the merge so validation can reject them loudly.
+      ...Object.fromEntries(Object.entries(raw.timeframes ?? {}).filter(([k]) => k !== "day" && k !== "hour")),
+    } as Record<Timeframe, TimeframeConfig>,
+  };
+  // Legacy daily fields mirror timeframes.day. If the file set only the legacy
+  // fields, they win for "day"; if it set only timeframes.day, mirror back.
+  // If it set both inconsistently, validateConfig fails loudly.
+  const rawHasLegacy = raw.baselineDays !== undefined || raw.minCandles !== undefined || raw.evaluationWindowsDays !== undefined;
+  const rawHasDayTf = raw.timeframes?.day !== undefined;
+  if (rawHasLegacy && !rawHasDayTf) {
+    cfg.timeframes.day = {
+      baselinePeriods: cfg.baselineDays,
+      evaluationWindowsPeriods: cfg.evaluationWindowsDays,
+      minCandles: cfg.minCandles,
+    };
+  } else if (rawHasDayTf && !rawHasLegacy) {
+    cfg.baselineDays = cfg.timeframes.day.baselinePeriods;
+    cfg.minCandles = cfg.timeframes.day.minCandles;
+    cfg.evaluationWindowsDays = cfg.timeframes.day.evaluationWindowsPeriods;
+  }
   validateConfig(cfg);
   return cfg;
+}
+
+/** Resolved period parameters for a timeframe. Invalid timeframe fails loudly. */
+export function timeframeParams(config: AtlasConfig, timeframe: Timeframe): TimeframeParams {
+  const tf = parseTimeframe(timeframe);
+  const t = config.timeframes?.[tf];
+  if (!t) throw new Error(`Invalid config: timeframes.${tf} is missing`);
+  return { timeframe: tf, periodSeconds: PERIOD_SECONDS[tf], ...t };
 }

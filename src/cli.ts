@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { writeFileSync, mkdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
-import { loadConfig, type AtlasConfig } from "./config.js";
+import { loadConfig, timeframeParams, type AtlasConfig } from "./config.js";
+import { parseTimeframe, windowLabel, type Timeframe } from "./timeframe.js";
 import {
   openDb, upsertPool, getPoolByAddress, getPoolById, insertCandles, getCandles,
   insertSnapshot, insertSignal, getSignalById, listSignals, upsertOutcome, getOutcomes,
-  dbStats, utcNow, type CandleRow, type SnapshotRow,
+  dbStats, dbStatsByTimeframe, SCHEMA_VERSION, utcNow, type CandleRow, type SnapshotRow,
 } from "./db.js";
 import { GeckoTerminalClient, splitPoolName } from "./gecko.js";
 import { detectSignals, matchPatterns, evaluateOutcome, patternStats } from "./engine.js";
@@ -17,9 +18,9 @@ import { evaluatePendingOutcomes } from "./evaluate.js";
 import { serveAtlas } from "./web.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.2.0 (audit-fix: H1/H2 + all MEDIUMs, engine/eval 1.1.0)";
+const VERSION = "market-atlas 1.3.0 (hourly-candle support, engine/eval 1.2.0)";
 
-interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; }
+interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; }
 
 function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
   const positional: string[] = [];
@@ -34,6 +35,11 @@ function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
     else if (a === "--pages" && args[i + 1]) flags.pages = Number(args[++i]);
     else if (a === "--port" && args[i + 1]) flags.port = Number(args[++i]);
     else if (a === "--host" && args[i + 1]) flags.host = args[++i];
+    else if (a === "--timeframe") {
+      if (!args[i + 1]) throw new Error("--timeframe requires a value: day or hour");
+      flags.timeframe = parseTimeframe(args[++i], "--timeframe value");
+    }
+    else if (a.startsWith("--timeframe=")) flags.timeframe = parseTimeframe(a.slice("--timeframe=".length), "--timeframe value");
     else if (a.startsWith("--")) throw new Error(`unknown flag: ${a}`);
     else positional.push(a);
   }
@@ -58,11 +64,12 @@ function dbPathLabel(config: AtlasConfig): string {
   return resolve(process.cwd(), process.env.ATLAS_DB ?? config.dbPath);
 }
 
-function dateStr(ts: number): string {
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+function dateStr(ts: number, timeframe: Timeframe = "day"): string {
+  const iso = new Date(ts * 1000).toISOString();
+  return timeframe === "day" ? iso.slice(0, 10) : iso.slice(0, 16).replace("T", " ") + " UTC";
 }
 
-async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTerminalClient, address: string): Promise<{ poolId: number; candlesNew: number; candlesTotal: number; liquidityUsd: number | null }> {
+async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTerminalClient, address: string, timeframe: Timeframe = "day"): Promise<{ poolId: number; candlesNew: number; candlesTotal: number; liquidityUsd: number | null }> {
   const detail = await client.poolDetail(address);
   const { base, quote } = splitPoolName(detail.name);
   const pool = upsertPool(db, {
@@ -75,13 +82,13 @@ async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTe
   if (detail.reserveUsd !== null || detail.volume24hUsd !== null || detail.priceUsd !== null) {
     insertSnapshot(db, { pool_id: pool.id, timestamp: nowTs, liquidity_usd: detail.reserveUsd, volume_24h: detail.volume24hUsd, price_usd: detail.priceUsd, source: "geckoterminal/pool", ingested_at: utcNow() });
   }
-  const ohlcv = await client.dailyOhlcv(address, 1000);
+  const ohlcv = timeframe === "hour" ? await client.hourlyOhlcv(address, 1000) : await client.dailyOhlcv(address, 1000);
   const rows: Omit<CandleRow, "id">[] = ohlcv.map((c) => ({
-    pool_id: pool.id, timeframe: "day", timestamp: c.timestamp, open: c.open, high: c.high,
-    low: c.low, close: c.close, volume: c.volume, source: "geckoterminal/ohlcv/day", ingested_at: utcNow(),
+    pool_id: pool.id, timeframe, timestamp: c.timestamp, open: c.open, high: c.high,
+    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: utcNow(),
   }));
   const candlesNew = insertCandles(db, rows);
-  const candlesTotal = getCandles(db, pool.id, "day").length;
+  const candlesTotal = getCandles(db, pool.id, timeframe).length;
   return { poolId: pool.id, candlesNew, candlesTotal, liquidityUsd: detail.reserveUsd };
 }
 
@@ -96,17 +103,17 @@ async function main(): Promise<void> {
   const { positional, flags } = parseFlags(rest);
 
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-    console.log(`${VERSION}\n\nUsage: atlas <command> [args] [--json] [--out <file>] [--limit N] [--pages N] [--llm] [--port N] [--host H]\n\n` +
+    console.log(`${VERSION}\n\nUsage: atlas <command> [args] [--json] [--out <file>] [--limit N] [--pages N] [--llm] [--port N] [--host H] [--timeframe day|hour]\n\n` +
       `  init                    Initialize database and migrations\n` +
-      `  scan                    Discover trending + new pools and ingest candidates\n` +
-      `  ingest <pool-address>   Fetch historical daily data for one pool\n` +
-      `  excavate <pool-address> Analyze a pool and detect historical signals\n` +
+      `  scan [--timeframe day|hour]  Discover trending + new pools and ingest candidates\n` +
+      `  ingest <pool-address> [--timeframe day|hour]  Fetch historical OHLCV for one pool (default daily)\n` +
+      `  excavate <pool-address> [--timeframe day|hour]  Analyze a pool and detect historical signals\n` +
       `  compare <signal-id>     Show historical pattern matches for a signal\n` +
-      `  evaluate                Evaluate pending 7-day and 14-day outcomes\n` +
+      `  evaluate [--timeframe day|hour]  Evaluate pending outcomes (daily 7d/14d, hourly 24h/72h; default daily)\n` +
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
       `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
-      `  status                  Show ingestion and database health\n` +
+      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown)\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
       `  version                 Print version\n` +
       `\nLLM report: set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) to enable --llm. Without a key, --llm falls back to the deterministic report and says so.\n`);
@@ -120,10 +127,11 @@ async function main(): Promise<void> {
   switch (cmd) {
     case "init": {
       const stats = dbStats(db);
-      emit(flags, { ok: true, schemaVersion: 1, db: dbPathLabel(config), stats }, `Database initialized at ${dbPathLabel(config)} (schema v1).\nTables: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(", ")}`);
+      emit(flags, { ok: true, schemaVersion: SCHEMA_VERSION, db: dbPathLabel(config), stats }, `Database initialized at ${dbPathLabel(config)} (schema v${SCHEMA_VERSION}).\nTables: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(", ")}`);
       break;
     }
     case "scan": {
+      const tf = flags.timeframe ?? "day";
       const pages = flags.pages ?? config.scanPages;
       const limit = flags.limit ?? 5;
       const seen = new Map<string, { address: string; reserveUsd: number | null; createdAt: string | null }>();
@@ -148,21 +156,22 @@ async function main(): Promise<void> {
       const ingested: { address: string; candlesNew: number; candlesTotal: number }[] = [];
       for (const address of candidates.slice(0, limit)) {
         try {
-          const r = await ingestPool(db, config, client, address);
+          const r = await ingestPool(db, config, client, address, tf);
           ingested.push({ address, candlesNew: r.candlesNew, candlesTotal: r.candlesTotal });
         } catch (e) { console.error(`scan: ingest failed for ${address}: ${(e as Error).message}`); }
       }
-      emit(flags, { discovered, filtered, candidates: candidates.length, ingested },
-        `Scan complete: ${discovered} pools discovered, ${filtered} filtered out (liquidity/age unverifiable or below minimum), ${candidates.length} candidates, ${ingested.length} ingested (limit ${limit}).\n` +
+      emit(flags, { timeframe: tf, discovered, filtered, candidates: candidates.length, ingested },
+        `Scan complete (${tf}): ${discovered} pools discovered, ${filtered} filtered out (liquidity/age unverifiable or below minimum), ${candidates.length} candidates, ${ingested.length} ingested (limit ${limit}).\n` +
         ingested.map((i) => `  ${i.address}: +${i.candlesNew} new candles, ${i.candlesTotal} total`).join("\n"));
       break;
     }
     case "ingest": {
       const address = positional[0];
       if (!address) fail("ingest requires a pool address");
-      const r = await ingestPool(db, config, client, address);
-      emit(flags, { poolAddress: address, ...r },
-        `Ingested ${address}: +${r.candlesNew} new daily candles (${r.candlesTotal} total), current liquidity $${r.liquidityUsd ?? "n/a"}.`);
+      const tf = flags.timeframe ?? "day";
+      const r = await ingestPool(db, config, client, address, tf);
+      emit(flags, { poolAddress: address, timeframe: tf, ...r },
+        `Ingested ${address}: +${r.candlesNew} new ${tf === "day" ? "daily" : "hourly"} candles (${r.candlesTotal} total), current liquidity $${r.liquidityUsd ?? "n/a"}.`);
       break;
     }
     case "excavate": {
@@ -170,27 +179,29 @@ async function main(): Promise<void> {
       if (!address) fail("excavate requires a pool address");
       const pool = getPoolByAddress(db, config.network, address);
       if (!pool) fail(`pool not in database: ${address} — run 'atlas ingest ${address}' first`);
-      const candles = getCandles(db, pool.id, "day");
+      const tf = flags.timeframe ?? "day";
+      const params = timeframeParams(config, tf);
+      const candles = getCandles(db, pool.id, tf);
       const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id) as unknown as SnapshotRow[];
-      if (candles.length < config.minCandles) {
-        emit(flags, { poolAddress: address, candles: candles.length, minCandles: config.minCandles, signals: [] },
-          `Pool ${address} has only ${candles.length} daily candles (minimum ${config.minCandles}). No signals evaluated — insufficient history, not a negative finding.`);
+      if (candles.length < params.minCandles) {
+        emit(flags, { poolAddress: address, timeframe: tf, candles: candles.length, minCandles: params.minCandles, signals: [] },
+          `Pool ${address} has only ${candles.length} ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.`);
         break;
       }
-      const detected = detectSignals(address, candles, snaps, config);
+      const detected = detectSignals(address, candles, snaps, config, tf);
       const ids: number[] = [];
       for (const d of detected) {
         ids.push(insertSignal(db, {
-          pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", detected_at: d.detectedAt,
+          pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: tf, detected_at: d.detectedAt,
           baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
           evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow(),
         }));
       }
       const human = detected.length === 0
-        ? `No UNUSUAL_TURNOVER signals in ${address} (${candles.length} candles). Volume never reached ${config.volumeAccelMultiplier}x its 14-day baseline with |price change| < ${config.priceChangeCapPct}%.`
-        : detected.map((d, i) => `Signal #${ids[i]} · ${dateStr(d.detectedAt)} · volume $${(d.observedValue ?? 0).toFixed(2)} vs baseline $${(d.baselineValue ?? 0).toFixed(2)} (${((d.observedValue ?? 0) / (d.baselineValue ?? 1)).toFixed(2)}x) · price change ${d.priceChangePct?.toFixed(2)}%`).join("\n");
-      emit(flags, { poolAddress: address, candles: candles.length, signals: detected.map((d, i) => ({ id: ids[i], detectedAt: d.detectedAt, date: dateStr(d.detectedAt), volumeAccel: d.evidence.feature.volumeAccel, vlr: d.evidence.feature.vlr })) },
-        `${detected.length} signal(s) in ${address}:\n${human}`);
+        ? `No UNUSUAL_TURNOVER signals in ${address} (${candles.length} ${tf} candles). Volume never reached ${config.volumeAccelMultiplier}x its ${params.baselinePeriods}-${tf} baseline with |price change| < ${config.priceChangeCapPct}%.`
+        : detected.map((d, i) => `Signal #${ids[i]} · ${dateStr(d.detectedAt, tf)} · volume $${(d.observedValue ?? 0).toFixed(2)} vs baseline $${(d.baselineValue ?? 0).toFixed(2)} (${((d.observedValue ?? 0) / (d.baselineValue ?? 1)).toFixed(2)}x) · price change ${d.priceChangePct?.toFixed(2)}%`).join("\n");
+      emit(flags, { poolAddress: address, timeframe: tf, candles: candles.length, signals: detected.map((d, i) => ({ id: ids[i], timeframe: tf, detectedAt: d.detectedAt, date: dateStr(d.detectedAt, tf), volumeAccel: d.evidence.feature.volumeAccel, vlr: d.evidence.feature.vlr })) },
+        `${detected.length} ${tf} signal(s) in ${address}:\n${human}`);
       break;
     }
     case "compare": {
@@ -198,25 +209,28 @@ async function main(): Promise<void> {
       if (!Number.isInteger(id)) fail("compare requires a signal id");
       const signal = getSignalById(db, id);
       if (!signal) fail(`signal not found: ${positional[0]}`);
+      if (flags.timeframe && flags.timeframe !== signal.timeframe)
+        fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — compare uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
       const evidence = JSON.parse(signal.evidence_json) as unknown as { feature: import("./features.js").DayFeatures };
       const candidates = buildCandidatesForCompare(db, config, id, signal.pool_id, signal.detected_at);
       const matches = matchPatterns(evidence.feature, candidates);
       const human = matches.length === 0
         ? `No comparable historical events found for signal #${id}.`
-        : matches.map((m) => `${m.eventDate} · ${m.poolAddress} · similarity ${m.similarity.toFixed(3)} · 7d: ${m.outcome7d ?? "unevaluated"} · 14d: ${m.outcome14d ?? "unevaluated"}\n    ${m.explanation}`).join("\n");
-      emit(flags, { signalId: id, matches }, `Historical matches for signal #${id} (${dateStr(signal.detected_at)}, pool ${pool?.pool_address}):\n${human}`);
+        : matches.map((m) => `${m.eventDate} · ${m.poolAddress} · similarity ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(signal.timeframe, o.windowPeriods)}: ${o.label ?? "unevaluated"}`).join(" · ")}\n    ${m.explanation}`).join("\n");
+      emit(flags, { signalId: id, timeframe: signal.timeframe, matches }, `Historical matches for signal #${id} (${dateStr(signal.detected_at, signal.timeframe)}, ${signal.timeframe}, pool ${pool?.pool_address}):\n${human}`);
       break;
     }
     case "evaluate": {
+      const tf = flags.timeframe ?? "day";
       const now = Math.floor(Date.now() / 1000);
-      const results = evaluatePendingOutcomes(db, config, now);
+      const results = evaluatePendingOutcomes(db, config, now, tf);
       const reevaluated = results.filter((r) => r.reevaluated).length;
       const stats = patternStats(results.map((r) => r.label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
-      emit(flags, { evaluated: results, reevaluated, stats },
+      emit(flags, { timeframe: tf, evaluated: results, reevaluated, stats },
         results.length === 0
-          ? "Nothing to evaluate: no signal has a fully elapsed 7-day or 14-day window without a current-version outcome yet."
-          : `Evaluated ${results.length} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + results.map((r) => `  signal #${r.signalId} · ${r.windowDays}d → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
+          ? `Nothing to evaluate (${tf}): no ${tf} signal has a fully elapsed evaluation window without a current-version outcome yet.`
+          : `Evaluated ${results.length} ${tf} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + results.map((r) => `  signal #${r.signalId} · ${windowLabel(tf, r.windowPeriods)} → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
             `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}`);
       break;
     }
@@ -224,7 +238,7 @@ async function main(): Promise<void> {
       const id = Number(positional[0]);
       if (!Number.isInteger(id)) fail("replay requires a signal id");
       const r = replaySignal(db, id, config);
-      const human = `Replay of signal #${r.signalId} (${r.signalType}) — pool ${r.poolAddress}, event ${r.detectedAtIso}\n` +
+      const human = `Replay of signal #${r.signalId} (${r.signalType}, ${r.timeframe}) — pool ${r.poolAddress}, event ${r.detectedAtIso}\n` +
         `Cutoff (point-in-time): ${r.cutoffIso} — no data after this timestamp was used.\n` +
         `Reproduced from cutoff data: ${r.reproduced ? "YES" : "NO"}\n` +
         (r.featureAtDetection
@@ -232,8 +246,8 @@ async function main(): Promise<void> {
           : "No feature row at detection time.\n") +
         `Thresholds: volumeAccel >= ${r.thresholds.volumeAccelMultiplier}x, |price change| < ${r.thresholds.priceChangeCapPct}%, completeness >= ${r.thresholds.minCompleteness}\n` +
         `Matches available at detection time: ${r.matchesAtDetectionTime.length}\n` +
-        r.matchesAtDetectionTime.map((m) => `  ${m.eventDate} · ${m.poolAddress} · sim ${m.similarity.toFixed(3)} · 7d ${m.outcome7d ?? "not yet known"} · 14d ${m.outcome14d ?? "not yet known"}`).join("\n") +
-        `\nOutcomes: ${r.outcomes.map((o) => `${o.windowDays}d=${o.label}`).join(", ") || "none yet"}\n` +
+        r.matchesAtDetectionTime.map((m) => `  ${m.eventDate} · ${m.poolAddress} · sim ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)} ${o.label ?? "not yet known"}`).join(" · ")}`).join("\n") +
+        `\nOutcomes: ${r.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)}=${o.label}`).join(", ") || "none yet"}\n` +
         `Engine: ${r.engineVersion}\n` +
         (r.notes.length ? `Notes:\n${r.notes.map((n) => `  - ${n}`).join("\n")}` : "");
       emit(flags, r, human);
@@ -288,11 +302,13 @@ async function main(): Promise<void> {
     }
     case "status": {
       const stats = dbStats(db);
-      const latest = listSignals(db, 5);
-      emit(flags, { db: dbPathLabel(config), stats, latestSignals: latest.map((s) => ({ id: s.id, type: s.signal_type, detectedAt: s.detected_at })) },
+      const byTimeframe = dbStatsByTimeframe(db);
+      const latest = listSignals(db, 5, flags.timeframe);
+      emit(flags, { db: dbPathLabel(config), stats, byTimeframe, latestSignals: latest.map((s) => ({ id: s.id, type: s.signal_type, timeframe: s.timeframe, detectedAt: s.detected_at })) },
         `Market Atlas status — DB: ${dbPathLabel(config)}\n` +
         Object.entries(stats).map(([k, v]) => `  ${k}: ${v}`).join("\n") +
-        `\nLatest signals:\n${latest.length ? latest.map((s) => `  #${s.id} ${s.signal_type} ${dateStr(s.detected_at)}`).join("\n") : "  (none)"}`);
+        `\nBy timeframe:\n  candles: day=${byTimeframe.candles.day}, hour=${byTimeframe.candles.hour}\n  signals: day=${byTimeframe.signals.day}, hour=${byTimeframe.signals.hour}` +
+        `\nLatest signals${flags.timeframe ? ` (${flags.timeframe})` : ""}:\n${latest.length ? latest.map((s) => `  #${s.id} ${s.signal_type} [${s.timeframe}] ${dateStr(s.detected_at, s.timeframe)}`).join("\n") : "  (none)"}`);
       break;
     }
     case "export": {
@@ -300,6 +316,8 @@ async function main(): Promise<void> {
       if (!Number.isInteger(id)) fail("export requires a signal id");
       const signal = getSignalById(db, id);
       if (!signal) fail(`signal not found: ${positional[0]}`);
+      if (flags.timeframe && flags.timeframe !== signal.timeframe)
+        fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — export uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
       const replay = replaySignal(db, id, config);
       const payload = { signal: { ...signal, evidence: JSON.parse(signal.evidence_json) }, pool, outcomes: getOutcomes(db, id), replay, exportedAt: utcNow(), engineVersion: config.engineVersion };

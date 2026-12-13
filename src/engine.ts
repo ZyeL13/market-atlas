@@ -1,4 +1,5 @@
-import type { AtlasConfig } from "./config.js";
+import { timeframeParams, type AtlasConfig } from "./config.js";
+import { windowLabel, type Timeframe } from "./timeframe.js";
 import type { CandleRow } from "./db.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
 
@@ -8,6 +9,8 @@ import { computeFeatures, type DayFeatures } from "./features.js";
 
 export interface SignalEvidence {
   signalType: "UNUSUAL_TURNOVER";
+  /** Candle timeframe this signal was detected on ("day" | "hour"). */
+  timeframe: Timeframe;
   detectedAt: number;
   poolAddress: string;
   feature: DayFeatures;
@@ -24,6 +27,7 @@ export interface SignalEvidence {
 }
 
 export interface DetectedSignal {
+  timeframe: Timeframe;
   detectedAt: number;
   baselineValue: number | null;
   observedValue: number | null;
@@ -44,20 +48,23 @@ export function detectSignals(
   candles: CandleRow[],
   snapshots: import("./db.js").SnapshotRow[],
   config: AtlasConfig,
+  timeframe: Timeframe = "day",
 ): DetectedSignal[] {
-  const features = computeFeatures(candles, snapshots, config.baselineDays);
+  const params = timeframeParams(config, timeframe);
+  const features = computeFeatures(candles, snapshots, params.baselinePeriods, params.periodSeconds);
   const out: DetectedSignal[] = [];
   for (const f of features) {
-    if (f.baselineCount < config.baselineDays) continue; // insufficient history: explicit skip
+    if (f.baselineCount < params.baselinePeriods) continue; // insufficient history: explicit skip
     if (f.volumeAccel === null || f.priceChangePct === null) continue;
     const volumeAccelPass = f.volumeAccel >= config.volumeAccelMultiplier;
     const vlrPass = f.vlrAccel === null ? null : f.vlrAccel >= config.vlrMultiplier;
     const priceChangePass = Math.abs(f.priceChangePct) < config.priceChangeCapPct;
     const completenessPass = f.completeness >= config.minCompleteness;
-    const baselinePass = f.baselineCount >= config.baselineDays;
+    const baselinePass = f.baselineCount >= params.baselinePeriods;
     if (!volumeAccelPass || vlrPass === false || !priceChangePass || !completenessPass || !baselinePass) continue;
     const evidence: SignalEvidence = {
       signalType: "UNUSUAL_TURNOVER",
+      timeframe,
       detectedAt: f.timestamp,
       poolAddress,
       feature: f,
@@ -66,15 +73,18 @@ export function detectSignals(
         vlrMultiplier: config.vlrMultiplier,
         priceChangeCapPct: config.priceChangeCapPct,
         minCompleteness: config.minCompleteness,
-        minBaselineCandles: config.baselineDays,
+        minBaselineCandles: params.baselinePeriods,
       },
       checks: { volumeAccelPass, vlrPass, priceChangePass, completenessPass, baselinePass },
       liquidityNote: f.vlr === null
         ? "No liquidity snapshot existed at or before this event, so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated."
         : `VLR ${f.vlr.toFixed(4)} from a liquidity snapshot at or before the event; VLR acceleration ${f.vlrAccel === null ? "n/a (no VLR baseline)" : f.vlrAccel.toFixed(2) + "x"}.`,
-      interpretation: "Unusual turnover: daily volume was far above its 14-day baseline while the daily price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.",
+      interpretation: timeframe === "day"
+        ? "Unusual turnover: daily volume was far above its 14-day baseline while the daily price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that."
+        : `Unusual turnover: hourly volume was far above its ${params.baselinePeriods}-hour baseline while the hourly price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.`,
     };
     out.push({
+      timeframe,
       detectedAt: f.timestamp,
       baselineValue: f.volumeBaseline,
       observedValue: f.volume,
@@ -97,6 +107,9 @@ export interface MatchCandidate {
   /** Outcome of this historical event, if already evaluated and known at the query time. */
   outcome7d: string | null;
   outcome14d: string | null;
+  /** All evaluation windows for the candidate's timeframe, in periods. */
+  outcomes?: { windowPeriods: number; label: string | null }[];
+  timeframe?: Timeframe;
 }
 
 export interface PatternMatch {
@@ -107,6 +120,8 @@ export interface PatternMatch {
   featureDiffs: Record<string, number>;
   outcome7d: string | null;
   outcome14d: string | null;
+  outcomes: { windowPeriods: number; label: string | null }[];
+  timeframe: Timeframe;
   explanation: string;
 }
 
@@ -172,6 +187,11 @@ export function matchPatterns(
       featureDiffs: diffs,
       outcome7d: c.outcome7d,
       outcome14d: c.outcome14d,
+      outcomes: c.outcomes ?? [
+        { windowPeriods: 7, label: c.outcome7d },
+        { windowPeriods: 14, label: c.outcome14d },
+      ],
+      timeframe: c.timeframe ?? "day",
       explanation: `Normalized Euclidean distance ${distance.toFixed(3)} over ${used} shared feature(s) ` +
         `(${keys.filter((k) => !missing.includes(k)).join(", ")}), scaled by the candidate population std. ` +
         (missing.length ? `Excluded (missing on one side, not imputed): ${missing.join(", ")}. ` : "") +
@@ -191,6 +211,9 @@ export type OutcomeLabel = "SURVIVED" | "DEAD_END" | "INCONCLUSIVE";
 export interface OutcomeEvaluation {
   label: OutcomeLabel;
   metrics: {
+    timeframe: Timeframe;
+    windowPeriods: number;
+    /** Legacy alias of windowPeriods (for daily signals: the window in days). */
     windowDays: number;
     candlesExpected: number;
     candlesObserved: number;
@@ -223,10 +246,15 @@ export function evaluateOutcome(
   eventVolume: number,
   candlesAfter: CandleRow[],
   snapshotsAfter: import("./db.js").SnapshotRow[],
-  windowDays: number,
+  windowPeriods: number,
   config: AtlasConfig,
+  timeframe: Timeframe = "day",
 ): OutcomeEvaluation {
-  const expected = windowDays;
+  const windowDays = windowPeriods; // legacy name in reason strings / metrics
+  const win = windowLabel(timeframe, windowPeriods); // "7d" daily, "24h" hourly
+  const per = timeframe === "day" ? "daily" : "hourly";
+  const eventPer = timeframe === "day" ? "event-day" : "event-hour";
+  const expected = windowPeriods;
   const observed = candlesAfter.length;
   const completeness = expected > 0 ? observed / expected : 0;
   const meanVolume = observed > 0 ? candlesAfter.reduce((a, c) => a + c.volume, 0) / observed : null;
@@ -238,29 +266,29 @@ export function evaluateOutcome(
   let reason: string;
   if (completeness < config.minCompleteness) {
     label = "INCONCLUSIVE";
-    reason = `Only ${observed}/${expected} candles observed in the ${windowDays}d window (completeness ${(completeness * 100).toFixed(0)}% < ${(config.minCompleteness * 100).toFixed(0)}% required). Missing data is not classified as failure.`;
+    reason = `Only ${observed}/${expected} candles observed in the ${win} window (completeness ${(completeness * 100).toFixed(0)}% < ${(config.minCompleteness * 100).toFixed(0)}% required). Missing data is not classified as failure.`;
   } else if (meanVolume !== null && meanVolume < config.survivalMinVolumeUsd) {
     label = "DEAD_END";
-    reason = `Mean daily volume $${meanVolume.toFixed(2)} over ${windowDays}d is below the survival minimum $${config.survivalMinVolumeUsd} — trading activity collapsed after the event.`;
+    reason = `Mean ${per} volume $${meanVolume.toFixed(2)} over ${win} is below the survival minimum $${config.survivalMinVolumeUsd} — trading activity collapsed after the event.`;
   } else if (relativeThreshold !== null && meanVolume !== null && meanVolume < relativeThreshold) {
     label = "DEAD_END";
-    reason = `Mean daily volume $${meanVolume.toFixed(2)} over ${windowDays}d is below ${config.survivalRelativeVolumePct}% of the event-day volume $${eventVolume.toFixed(2)} ($${relativeThreshold.toFixed(2)}) — activity collapsed relative to the event day, even though it cleared the $${config.survivalMinVolumeUsd} absolute floor.`;
+    reason = `Mean ${per} volume $${meanVolume.toFixed(2)} over ${win} is below ${config.survivalRelativeVolumePct}% of the ${eventPer} volume $${eventVolume.toFixed(2)} ($${relativeThreshold.toFixed(2)}) — activity collapsed relative to the event day, even though it cleared the $${config.survivalMinVolumeUsd} absolute floor.`;
   } else if (latestLiquidity !== null && latestLiquidity < config.survivalMinLiquidityUsd) {
     label = "DEAD_END";
-    reason = `Latest observed liquidity $${latestLiquidity.toFixed(2)} in the ${windowDays}d window is below the survival minimum $${config.survivalMinLiquidityUsd}.`;
+    reason = `Latest observed liquidity $${latestLiquidity.toFixed(2)} in the ${win} window is below the survival minimum $${config.survivalMinLiquidityUsd}.`;
   } else {
     label = "SURVIVED";
     const relNote = relativeThreshold !== null
-      ? ` and ${config.survivalRelativeVolumePct}% of the event-day volume ($${relativeThreshold.toFixed(2)})`
+      ? ` and ${config.survivalRelativeVolumePct}% of the ${eventPer} volume ($${relativeThreshold.toFixed(2)})`
       : "";
     reason = snapshotsAfter.length === 0
-      ? `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd}${relNote}; no liquidity observations exist in the window, so survival is judged on activity only.`
-      : `Mean daily volume $${meanVolume?.toFixed(2)} over ${windowDays}d stayed above $${config.survivalMinVolumeUsd}${relNote} and latest liquidity $${latestLiquidity?.toFixed(2)} stayed above $${config.survivalMinLiquidityUsd}.`;
+      ? `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote}; no liquidity observations exist in the window, so survival is judged on activity only.`
+      : `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote} and latest liquidity $${latestLiquidity?.toFixed(2)} stayed above $${config.survivalMinLiquidityUsd}.`;
   }
   return {
     label,
     metrics: {
-      windowDays, candlesExpected: expected, candlesObserved: observed, completeness,
+      timeframe, windowPeriods, windowDays, candlesExpected: expected, candlesObserved: observed, completeness,
       meanVolumeUsd: meanVolume, eventVolumeUsd: eventVolume,
       relativeVolumeThresholdUsd: relativeThreshold,
       latestLiquidityUsd: latestLiquidity, liquidityObservations: snapshotsAfter.length, reason,

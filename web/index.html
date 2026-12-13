@@ -52,12 +52,12 @@
         <div class="card"><b>${o.pools}</b><span>pools tracked</span></div>
         <div class="card"><b>${o.signals}</b><span>signals detected</span></div>
         <div class="card"><b>${o.outcomes}</b><span>outcome windows evaluated</span></div>
-        <div class="card"><b>${o.candles}</b><span>daily candles stored</span></div>
+        <div class="card"><b>${o.candles}</b><span>candles stored (daily + hourly)</span></div>
         <div class="card"><b>${s.survivalRate === null ? 'n/a' : pct(s.survivalRate)}</b><span>survival rate (conclusive only, n=${s.conclusive})</span></div>
         <div class="card"><b>${o.raw_responses}</b><span>raw API responses preserved</span></div>
       </div>
       <p class="muted">Outcomes: ${s.survived} SURVIVED · ${s.deadEnd} DEAD_END · ${s.inconclusive} INCONCLUSIVE. Wilson 95% CI: ${s.wilson95 ? pct(s.wilson95.lower) + '–' + pct(s.wilson95.upper) : 'n/a'}.${s.conclusive < 10 ? ' Sample size is small — do not treat this rate as reliable.' : ''}</p>
-      <p class="warn">Known limitation (pending end audit): survival thresholds are absolute ($500 volume / $1000 liquidity), so at these volumes SURVIVED is near-automatic. The rate above is correct under the stated rule, not a prediction.</p>
+      <p class="warn">How to read this: SURVIVED means mean volume over the window stayed at or above both $500 and 10% of event-day volume (relative rule, atlas-eval/1.2.0). The rate is correct under the stated rule, not a prediction. Hourly signals cluster in volatile episodes, so they are not independent observations.</p>
       <h2>Recent investigations</h2>
       ${o.recentSignals.length === 0 ? '<p class="muted">No signals yet — run <code>atlas scan</code> then <code>atlas excavate &lt;pool&gt;</code>.</p>' : `
       <table><thead><tr><th>Signal</th><th>Date</th><th>Pool</th><th>Volume vs baseline</th></tr></thead><tbody>

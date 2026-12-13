@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { AtlasConfig } from "./config.js";
+import { timeframeParams, type AtlasConfig } from "./config.js";
 import { getOutcomes, listSignals, upsertOutcome, utcNow, type CandleRow, type SnapshotRow } from "./db.js";
 import { evaluateOutcome, type OutcomeLabel } from "./engine.js";
+import { parseTimeframe, type Timeframe } from "./timeframe.js";
 
 /**
  * Outcome evaluation, shared by the CLI (`atlas evaluate`) and the demo
@@ -12,35 +13,58 @@ import { evaluateOutcome, type OutcomeLabel } from "./engine.js";
  * what makes `atlas evaluate` pick up rule changes (e.g. the relative
  * survival rule in atlas-eval/1.1.0) on already-evaluated signals. An outcome
  * already computed under the current version is left untouched.
+ *
+ * Equivalence (v1.3.0): atlas-eval/1.2.0 added hourly evaluation; the DAILY
+ * rules are identical to atlas-eval/1.1.0. A daily outcome stored under
+ * 1.1.0 is therefore NOT churned just because the version string moved —
+ * re-evaluating it would rewrite evaluated_at/metrics for zero rule change
+ * and destroy the recorded history. Hourly outcomes have no 1.1.0
+ * predecessor, so they are always computed under the current version.
  */
 export interface EvaluationResult {
   signalId: number;
+  timeframe: Timeframe;
+  windowPeriods: number;
+  /** Legacy alias of windowPeriods. */
   windowDays: number;
   label: OutcomeLabel;
   /** True when an outcome from an older evaluation version was recomputed. */
   reevaluated: boolean;
 }
 
+/** True when a stored outcome's version is rule-equivalent to the configured
+ * one for that timeframe, so it must be left untouched. */
+export function evaluationVersionEquivalent(stored: string, config: AtlasConfig, timeframe: Timeframe): boolean {
+  if (stored === config.evaluationVersion) return true;
+  // Daily rules unchanged between 1.1.0 and 1.2.0 (1.2.0 only added hourly).
+  if (timeframe === "day" && stored === "atlas-eval/1.1.0" && config.evaluationVersion === "atlas-eval/1.2.0") return true;
+  return false;
+}
+
 export function evaluatePendingOutcomes(
   db: DatabaseSync,
   config: AtlasConfig,
   nowTs: number,
+  timeframe?: Timeframe,
 ): EvaluationResult[] {
-  const signals = listSignals(db, 500);
+  const signals = listSignals(db, 500, timeframe);
   const results: EvaluationResult[] = [];
   for (const s of signals) {
-    for (const w of config.evaluationWindowsDays) {
-      if (nowTs < s.detected_at + w * 86400) continue; // window not yet elapsed
-      const existing = getOutcomes(db, s.id).find((o) => o.evaluation_window_days === w);
-      if (existing && existing.evaluation_version === config.evaluationVersion) continue;
-      const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = 'day' AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
-        .all(s.pool_id, s.detected_at, s.detected_at + w * 86400) as unknown as CandleRow[];
+    const tf = parseTimeframe(s.timeframe, "signal timeframe");
+    const params = timeframeParams(config, tf);
+    for (const w of params.evaluationWindowsPeriods) {
+      const windowSeconds = w * params.periodSeconds;
+      if (nowTs < s.detected_at + windowSeconds) continue; // window not yet elapsed
+      const existing = getOutcomes(db, s.id).find((o) => o.window_periods === w);
+      if (existing && evaluationVersionEquivalent(existing.evaluation_version, config, tf)) continue;
+      const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
+        .all(s.pool_id, tf, s.detected_at, s.detected_at + windowSeconds) as unknown as CandleRow[];
       const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
-        .all(s.pool_id, s.detected_at, s.detected_at + w * 86400) as unknown as SnapshotRow[];
+        .all(s.pool_id, s.detected_at, s.detected_at + windowSeconds) as unknown as SnapshotRow[];
       const ev = JSON.parse(s.evidence_json) as unknown as { feature: { volume: number } };
-      const out = evaluateOutcome(s.detected_at, ev.feature.volume, candles, snaps, w, config);
-      upsertOutcome(db, { signal_id: s.id, evaluation_window_days: w, evaluated_at: utcNow(), outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics), evaluation_version: config.evaluationVersion });
-      results.push({ signalId: s.id, windowDays: w, label: out.label, reevaluated: existing !== undefined });
+      const out = evaluateOutcome(s.detected_at, ev.feature.volume, candles, snaps, w, config, tf);
+      upsertOutcome(db, { signal_id: s.id, evaluation_window_days: w, window_periods: w, evaluated_at: utcNow(), outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics), evaluation_version: config.evaluationVersion });
+      results.push({ signalId: s.id, timeframe: tf, windowPeriods: w, windowDays: w, label: out.label, reevaluated: existing !== undefined });
     }
   }
   return results;

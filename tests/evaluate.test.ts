@@ -86,7 +86,7 @@ test("evaluate: an outcome stored under an OLD version is recomputed under the c
     assert.ok(results.every((r) => r.label === "DEAD_END"), "relative rule flips both windows to DEAD_END");
     const stored = getOutcomes(db, id);
     assert.ok(stored.every((o) => o.outcome_label === "DEAD_END"));
-    assert.ok(stored.every((o) => o.evaluation_version === "atlas-eval/1.1.0"));
+    assert.ok(stored.every((o) => o.evaluation_version === DEFAULT_CONFIG.evaluationVersion));
     // Second run: now current-version, nothing to do.
     assert.equal(evaluatePendingOutcomes(db, DEFAULT_CONFIG, eventTs + 15 * DAY).length, 0);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }

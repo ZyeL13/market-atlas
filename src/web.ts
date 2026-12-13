@@ -4,7 +4,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import type { AtlasConfig } from "./config.js";
-import { dbStats, getOutcomes, getPoolById, getSignalById, listSignals } from "./db.js";
+import { dbStats, dbStatsByTimeframe, getOutcomes, getPoolById, getSignalById, listSignals } from "./db.js";
 import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
@@ -34,14 +34,14 @@ function overview(db: DatabaseSync) {
   const recent = listSignals(db, 10).map((s) => {
     const pool = getPoolById(db, s.pool_id);
     return {
-      id: s.id, type: s.signal_type, detectedAt: s.detected_at,
+      id: s.id, type: s.signal_type, timeframe: s.timeframe, detectedAt: s.detected_at,
       date: new Date(s.detected_at * 1000).toISOString().slice(0, 10),
       poolAddress: pool?.pool_address ?? null,
       symbols: pool ? `${pool.base_token_symbol ?? "?"} / ${pool.quote_token_symbol ?? "?"}` : null,
       observedValue: s.observed_value, baselineValue: s.baseline_value, priceChangePct: s.price_change_pct,
     };
   });
-  return { ...stats, survival, recentSignals: recent };
+  return { ...stats, byTimeframe: dbStatsByTimeframe(db), survival, recentSignals: recent };
 }
 
 function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
@@ -55,7 +55,7 @@ function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
   const matches = feature ? matchPatterns(feature, candidates) : [];
   const replay = replaySignal(db, id, config);
   return {
-    signal: { ...signal, evidence },
+    signal: { ...signal, timeframe: signal.timeframe, evidence },
     pool,
     outcomes,
     matches,
@@ -76,7 +76,7 @@ export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server
       }
       if (url.pathname === "/api/overview") { json(res, 200, overview(db)); return; }
       if (url.pathname === "/api/status") {
-        json(res, 200, { stats: dbStats(db), engineVersion: config.engineVersion, evaluationVersion: config.evaluationVersion, network: config.network });
+        json(res, 200, { stats: dbStats(db), byTimeframe: dbStatsByTimeframe(db), engineVersion: config.engineVersion, evaluationVersion: config.evaluationVersion, network: config.network });
         return;
       }
       const signalMatch = url.pathname.match(/^\/api\/signals\/(\d+)(\/report)?$/);

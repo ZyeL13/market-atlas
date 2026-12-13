@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AtlasConfig } from "./config.js";
+import { parseTimeframe, type Timeframe } from "./timeframe.js";
 import { getOutcomes, getPoolById, getSignalById, utcNow } from "./db.js";
 import { patternStats, WILSON_Z } from "./engine.js";
 import { replaySignal } from "./replay.js";
@@ -29,6 +30,7 @@ export interface LlmPayload {
   signal: {
     id: number;
     type: string;
+    timeframe: Timeframe;
     date: string;
     poolAddress: string;
     poolSymbols: string;
@@ -48,8 +50,8 @@ export interface LlmPayload {
     thresholds: { volumeAccelMultiplier: number; vlrMultiplier: number; priceChangeCapPct: number; minCompleteness: number };
     interpretation: string;
   };
-  historicalMatches: { date: string; poolAddress: string; similarity: number; outcome7d: string | null; outcome14d: string | null; explanation: string }[];
-  outcomes: { windowDays: number; label: string; reason: string }[];
+  historicalMatches: { date: string; poolAddress: string; similarity: number; outcome7d: string | null; outcome14d: string | null; outcomes: { windowPeriods: number; label: string | null }[]; explanation: string }[];
+  outcomes: { windowPeriods: number; windowDays: number; label: string; reason: string }[];
   patternStats: ReturnType<typeof patternStats>;
   /** Wilson confidence level: the "95%" in "Wilson 95% confidence interval"
    * is a methodology constant (z = 1.96), stated here so a report citing it
@@ -76,7 +78,8 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
   const outcomes = getOutcomes(db, signalId);
   const stats = patternStats(outcomes.map((o) => o.outcome_label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
   const f = evidence.feature;
-  const candlesForPool = (db.prepare("SELECT COUNT(*) AS n FROM candles WHERE pool_id = ?").get(signal.pool_id) as unknown as { n: number }).n;
+  const tf = parseTimeframe(signal.timeframe, "signal timeframe");
+  const candlesForPool = (db.prepare("SELECT COUNT(*) AS n FROM candles WHERE pool_id = ? AND timeframe = ?").get(signal.pool_id, tf) as unknown as { n: number }).n;
   const poolsTracked = (db.prepare("SELECT COUNT(*) AS n FROM pools").get() as unknown as { n: number }).n;
   const signalsTotal = (db.prepare("SELECT COUNT(*) AS n FROM signals").get() as unknown as { n: number }).n;
   const payload: LlmPayload = {
@@ -86,6 +89,7 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
     signal: {
       id: signal.id,
       type: signal.signal_type,
+      timeframe: tf,
       date: new Date(signal.detected_at * 1000).toISOString().slice(0, 10),
       poolAddress: pool?.pool_address ?? "?",
       poolSymbols: `${pool?.base_token_symbol ?? "?"} / ${pool?.quote_token_symbol ?? "?"}`,
@@ -112,11 +116,11 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
     },
     historicalMatches: replay.matchesAtDetectionTime.slice(0, 5).map((m) => ({
       date: m.eventDate, poolAddress: m.poolAddress, similarity: m.similarity,
-      outcome7d: m.outcome7d, outcome14d: m.outcome14d, explanation: m.explanation,
+      outcome7d: m.outcome7d, outcome14d: m.outcome14d, outcomes: m.outcomes, explanation: m.explanation,
     })),
     outcomes: outcomes.map((o) => {
       const m = JSON.parse(o.observed_metrics_json) as unknown as { reason: string };
-      return { windowDays: o.evaluation_window_days, label: o.outcome_label, reason: m.reason };
+      return { windowPeriods: o.window_periods, windowDays: o.window_periods, label: o.outcome_label, reason: m.reason };
     }),
     patternStats: stats,
     confidence: { levelPct: 95, z: WILSON_Z },
@@ -124,8 +128,12 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
     limitations: [
       "Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event.",
       "A high historical survival rate is not a prediction guarantee; sample sizes are small and the market regime may differ.",
-      "Survival requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes.",
-      "Daily resolution only; intraday structure is invisible.",
+      tf === "day"
+        ? "Survival requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes."
+        : "Survival requires mean hourly volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-hour volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes.",
+      tf === "day"
+        ? "Daily resolution only; intraday structure is invisible."
+        : "Hourly resolution; structure inside one hour is invisible, and hourly history is capped at about 1000 candles per pool.",
     ],
   };
   const json = JSON.stringify(payload);
@@ -178,6 +186,7 @@ interface AllowedNumbers {
   any: number[];
   accelerations: number[];
   dayValues: number[];
+  hourValues: number[];
   counts: { pools: number; signals: number; candles: number };
   percents: number[];
 }
@@ -205,10 +214,13 @@ function collectAllowedNumbers(payload: LlmPayload): { numbers: AllowedNumbers; 
   walk(payload);
   const accelerations = [payload.observed.volumeAcceleration, payload.observed.vlrAcceleration]
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
-  const dayValues = [
+  const periodValues = [
     payload.observed.baselineCandles,
-    ...payload.outcomes.map((o) => o.windowDays),
+    ...payload.outcomes.map((o) => o.windowPeriods),
   ];
+  // "N days" is only traceable for a daily signal, "N hours" only for hourly.
+  const dayValues = payload.signal.timeframe === "day" ? periodValues : [];
+  const hourValues = payload.signal.timeframe === "hour" ? periodValues : [];
   const counts = {
     pools: payload.context.poolsTracked,
     signals: payload.context.signalsTotal,
@@ -226,6 +238,7 @@ function collectAllowedNumbers(payload: LlmPayload): { numbers: AllowedNumbers; 
       any: any.filter((n) => Number.isFinite(n)),
       accelerations,
       dayValues,
+      hourValues,
       counts,
       percents: percents.filter((n) => Number.isFinite(n)),
     },
@@ -333,10 +346,11 @@ export function validateLlmReport(text: string, payload: LlmPayload): string[] {
     if (after.startsWith("%")) { list = allowed.percents; unit = "%"; }
     else if (/^x\b/i.test(after)) { list = allowed.accelerations; unit = "x"; }
     else if (/^-\s*days?\b/i.test(after) || /^\s+days?\b/i.test(after)) { list = allowed.dayValues; unit = "days"; }
+    else if (/^-\s*hours?\b/i.test(after) || /^\s+hours?\b/i.test(after)) { list = allowed.hourValues; unit = "hours"; }
     else if (/^\s+pools?\b/i.test(after)) { list = [allowed.counts.pools]; unit = "pools"; }
     else if (/^\s+signals?\b/i.test(after)) { list = [allowed.counts.signals]; unit = "signals"; }
     else if (/^\s+candles?\b/i.test(after)) { list = [allowed.counts.candles]; unit = "candles"; }
-    else if (/^\s+windows?\b/i.test(after)) { list = allowed.dayValues; unit = "windows"; }
+    else if (/^\s+windows?\b/i.test(after)) { list = [...allowed.dayValues, ...allowed.hourValues]; unit = "windows"; }
     else { list = allowed.any; }
     if (!numberAllowed(n, list)) {
       const shown = unit === "bare" ? raw : unit === "x" ? `${raw}x` : unit === "%" ? `${raw}%` : `${raw} ${unit}`;

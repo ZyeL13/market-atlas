@@ -2,8 +2,8 @@
   "baselineDays": 14,
   "dbBusyTimeoutMs": 5000,
   "dbPath": "data/market-atlas.db",
-  "engineVersion": "atlas-engine/1.1.0",
-  "evaluationVersion": "atlas-eval/1.1.0",
+  "engineVersion": "atlas-engine/1.2.0",
+  "evaluationVersion": "atlas-eval/1.2.0",
   "evaluationWindowsDays": [
     7,
     14
@@ -26,5 +26,23 @@
   "survivalMinVolumeUsd": 500,
   "survivalRelativeVolumePct": 10,
   "vlrMultiplier": 3,
-  "volumeAccelMultiplier": 3
+  "volumeAccelMultiplier": 3,
+  "timeframes": {
+    "day": {
+      "baselinePeriods": 14,
+      "evaluationWindowsPeriods": [
+        7,
+        14
+      ],
+      "minCandles": 15
+    },
+    "hour": {
+      "baselinePeriods": 168,
+      "evaluationWindowsPeriods": [
+        24,
+        72
+      ],
+      "minCandles": 169
+    }
+  }
 }

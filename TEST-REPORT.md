@@ -1,4 +1,42 @@
-# Test Report — Market Atlas audit-fix (v1.2.0)
+# Test Report — Market Atlas hourly support (v1.3.0)
+
+Date: 2026-12-12. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js` (Node built-in test runner, no test framework dependency).
+
+## Result: 88 tests, 88 pass, 0 fail
+
+78 pre-existing tests stay green (three assertions updated for the engine/eval version bump only: config defaults, evaluate stored-version stamp, rebuild engine stamp — no assertion weakened) plus 10 new tests in `tests/hourly.test.ts`:
+
+| New test | What is covered |
+|---|---|
+| hourly completeness | calendar-window completeness over 168h lookback with gaps (present/169), full window 1.0, `computeFeatures` hourly completeness (H2 generalized) |
+| hourly detection | UNUSUAL_TURNOVER on hourly candles, 168h baseline, evidence `timeframe: "hour"`, VLR null recorded as skipped |
+| hourly VLR gate | VLR accel 1.5x blocks the hourly signal (H1 hourly), constant-liquidity 5x passes |
+| migration 002 | genuine v1-schema DB (canonical 001 SQL + signal/outcome/LLM-report rows) migrates to v2 with all data/ids preserved, timeframe backfilled `day`, `window_periods` backfilled, hourly signal insertable at the same day-boundary timestamp without colliding, daily upsert still in place |
+| config validation | hourly baseline/windows/minCandles fail loudly, unknown timeframe key rejected, legacy-vs-`timeframes.day` disagreement rejected, hourly defaults 168/[24,72] |
+| CLI flag validation | `--timeframe week` and `--timeframe=minute` exit non-zero; `status --timeframe hour` prints per-timeframe breakdown |
+| timeframe isolation | compare candidates and replay matches never mix hourly/daily in either direction; hourly replay reproduces |
+| daily outcomes untouched | daily outcomes stamped atlas-eval/1.1.0 are byte-identical after `evaluate` under atlas-eval/1.2.0 (equivalence skip) |
+| hourly evaluation | 24h window elapsed before 72h, both SURVIVED on sustained volume, `window_periods` [24, 72] stored; missing post-event hours → INCONCLUSIVE, never DEAD_END |
+| report formatting | "VLR acceleration: n/a", never "n/ax"; timeframe stated in the report |
+
+## Live hourly verification (2026-12-12, real GeckoTerminal API)
+
+Pre-change live DB was snapshotted (counts + row hashes + full backup) before any hourly work. Migration 002 applied on first open: counts unchanged (8 pools, 565 daily candles, 5 daily signals, 10 outcomes, 9 reports).
+
+- `atlas ingest <pool> --timeframe hour` for the 8 live pools (client spacing ≥2.1s respected): **5,221 hourly candles** stored — CLAUDIA 1000, TripleT 1000, SI 1000, mihao 1000, Punch 1000 (API cap), TWO 75, LDR 82, QEPE 64. Snapshots 14 → 22 (one per ingest, as usual); raw_responses 51 → 67.
+- `atlas excavate --timeframe hour`: **184 hourly signals** — Punch 60, TripleT 53, SI 37, mihao 18, CLAUDIA 16. TWO/LDR/QEPE honestly skipped (75/82/64 hourly candles < 169 minimum — insufficient history, not a negative finding). Thresholds were not tuned.
+- `atlas evaluate --timeframe hour`: **345 outcome windows** evaluated — 24h: 159 SURVIVED / 24 DEAD_END; 72h: 137 SURVIVED / 25 DEAD_END; survival 85.8% (conclusive n=345). Remaining windows had not fully elapsed yet.
+- `atlas evaluate` (daily): "Nothing to evaluate" — daily outcomes under atlas-eval/1.1.0 were not churned by the 1.2.0 bump.
+- **Daily data verified byte-identical before/after**: 565 daily candles, 5 daily signals (all pre-existing columns incl. evidence_json), 10 daily outcomes (incl. evaluated_at, metrics, evaluation_version atlas-eval/1.1.0), reports, and pools all identical to the pre-change snapshot.
+- Spot checks: `atlas compare 189`, `atlas replay 189` (reproduced YES, hourly matches with 24h/72h outcomes), `atlas report 189` (hourly wording, 168-hour baseline) all work on an hourly signal.
+
+## Demo from a clean copy (v1.3.0)
+
+Re-verified for v1.3.0: fresh copy without `data/*.db`/`node_modules`, `npm ci` + `npm run demo` exits 0. The rebuild script now infers OHLCV timeframe from candle spacing and reproduces the live DB including hourly rows (8 pools, 5,786 candles, 22 snapshots, 189 signals, 355 outcomes at verification time); schema migrates to v2 on open.
+
+---
+
+# Test Report — Market Atlas audit-fix (v1.2.0, historical)
 
 Date: 2026-12-10. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js` (Node built-in test runner, no test framework dependency).
 
@@ -56,7 +94,7 @@ Pre-fix state was snapshotted before any fix (`/tmp/atlas-prefix-state.txt`, plu
 
 ## Not tested / out of scope
 
-- Hourly candles — client method exists, CLI does not use it.
+- Hourly candles — DONE in v1.3.0 (see top of this report).
 - Behaviour under sustained 429s from GeckoTerminal (backoff is implemented and unit-adjacent, but no live rate-limit episode occurred during testing). **Correction (v1.2.0): this line was wrong.** A live rate-limit episode DID occur during the 2026-12-10 live run: **17× HTTP 429 responses** were received and preserved (6 pool-detail, 8 OHLCV, 3 new-pools — all with error_code 429 in `data/raw/` and in `raw_responses`, 17 of 51 rows). The client retried with backoff and the run completed; the v1.1.0 client also persisted those error bodies, which v1.2.0 no longer does (audit F1).
 ## Live smoke test — MVP core (real GeckoTerminal API, 2026-12-10, unchanged)
 

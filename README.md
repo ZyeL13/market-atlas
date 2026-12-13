@@ -1,88 +1,163 @@
-# Market Atlas — MVP Core
+# Market Atlas
 
-Deterministic crypto market intelligence for Solana token pools. Discover → Excavate → Compare → Evaluate → Report. Every conclusion is reproducible from stored data and explicit calculation rules.
+**Deterministic market intelligence for Solana token pools: find where turnover suddenly spiked without a price move, match it against history, and measure what actually happened next — every number reproducible from stored CoinGecko Onchain data and explicit rules.**
 
-**Scope of this build (full MVP, Phases 1–4 + 5 + 6 + 7, v1.2.0):** GeckoTerminal ingestion, SQLite storage, deterministic signal engine, evidence replay, LLM-narrated Field Reports (validated against the deterministic payload, with a deterministic fallback when no LLM key is configured), full CLI, and a read-only web dashboard. **v1.2.0 is the audit-fix release** for the v1.1.0 end audit (verdict REJECT): it fixes both HIGH findings (VLR gate, calendar-window completeness) and all MEDIUM findings, including the relative survival rule — see [CHANGELOG.md](CHANGELOG.md) and [TEST-REPORT.md](TEST-REPORT.md).
+Market Atlas discovers overlooked Solana pools, reconstructs their trading history, detects *unusual turnover* events (volume ≥3× its baseline while price barely moves), finds comparable past events, and evaluates whether activity survived or died afterwards. It is an analytics and evidence tool: no trading, no price prediction, no BUY/SELL, no accumulation claims. An LLM may narrate a Field Report, but only from a validated deterministic payload — it computes nothing and every number in its text is checked against the payload.
 
-**What Market Atlas is NOT:** a trading bot, a price-prediction engine, an LLM signal generator, a wallet surveillance tool. Signals mean *unusual turnover*, never accumulation and never a BUY/SELL recommendation.
+![Market Atlas dashboard overview](docs/screenshots/dashboard-overview.png)
+
+*Read-only dashboard over the stored SQLite database (live data, 14 Dec 2026).*
+
+![Signal detail with evidence, historical matches, and Field Report](docs/screenshots/signal-detail.png)
+
+*Signal #1 detail: metrics, point-in-time replay proof, historical matches with outcomes, and the stored LLM-narrated Field Report.*
+
+## How it works
+
+**DISCOVER → EXCAVATE → COMPARE → EVALUATE → REPORT**
+
+1. **Discover** — pull trending + new Solana pools from CoinGecko Onchain (GeckoTerminal), filter by liquidity, ingest candidates.
+2. **Excavate** — reconstruct daily and hourly OHLCV history per pool and detect `UNUSUAL_TURNOVER` events: volume acceleration ≥3× the prior-period baseline (14 days daily / 168 hours hourly), |price change| <10%, calendar-window data completeness ≥0.8, and a volume/liquidity (VLR) gate whenever real liquidity data exists.
+3. **Compare** — normalized-Euclidean pattern matching against earlier events of the same timeframe, with missing features excluded and explained, never imputed. Same-pool overlapping events are excluded.
+4. **Evaluate** — what happened after similar events: 7d/14d windows (daily) and 24h/72h windows (hourly) labelled `SURVIVED` / `DEAD_END` / `INCONCLUSIVE`. Survival requires mean window volume to clear both a $500 floor and 10% of event-day volume. Missing data is `INCONCLUSIVE`, never `DEAD_END`; a price rise alone is never `SURVIVED`. Rates carry Wilson 95% confidence intervals over conclusive outcomes only.
+5. **Report** — deterministic Markdown Field Reports from stored evidence, plus optional LLM narration validated number-by-number against the deterministic payload, with automatic fallback. Any signal can be **replayed** from point-in-time data only — no look-ahead — to prove the detection was knowable at the time.
+
+## Live data (as of 14 Dec 2026, 05:49 WIB)
+
+The database accumulates continuously via a 6-hourly scan. At packaging time:
+
+| Metric | Value |
+|---|---:|
+| Pools tracked | 52 |
+| Candles stored | 16,231 (2,017 daily + 14,214 hourly) |
+| Liquidity snapshots | 242 |
+| Signals detected | 587 (46 daily + 541 hourly) |
+| Outcome windows evaluated | 1,092 (909 SURVIVED · 169 DEAD_END · 14 INCONCLUSIVE) |
+| Conclusive survival rate | 84.3% (Wilson 95% CI 82.0–86.4%, n=1,078) |
+| Raw API responses preserved | 549 |
+
+Survival by window: daily 7d **90.7%** (39/43), daily 14d **89.7%** (35/39); hourly 24h **84.9%** (443/522 conclusive, 12 inconclusive), hourly 72h **82.7%** (392/474 conclusive, 2 inconclusive). These are measurements of what happened after past events under the stated rules — not predictions.
+
+## How CoinGecko data is used
+
+All market data comes from the public **CoinGecko Onchain / GeckoTerminal API** (`https://api.geckoterminal.com/api/v2`, keyless):
+
+- `GET /networks/solana/trending_pools` and `/new_pools` — pool discovery
+- `GET /networks/solana/pools/{address}` — pool detail, current liquidity (`reserve_in_usd`) snapshots
+- `GET /networks/solana/pools/{address}/ohlcv/day` and `/ohlcv/hour` — historical candles (USD)
+
+The client respects the free tier: ≥2.1s between calls, 15s timeout, exponential backoff on 429/5xx, response-size caps. **Every raw API response is preserved** (SQLite `raw_responses` table + JSON files under `data/raw/`, retention-capped at the newest 200 files) as an audit store — a working database with pools, candles, signals, and outcomes rebuilds deterministically from the shipped raw files with no API calls (`scripts/rebuild-db-from-raw.mjs`), which is what makes the demo reproducible from a fresh clone. (The rebuild is a subset of the live DB once retention pruning has rotated older raw files out; it reproduces the full pipeline, not every accumulated row.)
+
+One Phase 0 finding shaped the design: **OHLCV carries no historical liquidity** — only the current reserve snapshot exists. So volume acceleration is the primary historical signal, and VLR is computed only when a real snapshot existed at or before the event; otherwise it is recorded as `null`, never estimated or proxied. Snapshots accumulate with each scan, so VLR coverage grows over real operation (6 of 587 signals have non-null VLR so far).
+
+## Architecture
+
+- **TypeScript + Node ≥24**, built-in `node:sqlite` — zero native dependencies, no Docker/Redis/Postgres.
+- **CLI-first** (`atlas` commands below, all `--json`-capable), minimalist **read-only web dashboard** secondary (`atlas serve`, GET-only API over stored data).
+- **Deterministic core**: detection, matching, evaluation, confidence intervals, and replay are pure functions of stored data + `atlas.config.json` thresholds. Engine/evaluation versions are stamped on every signal/outcome.
+- **LLM as narrator only**: receives a compact validated JSON payload (≤12,000 chars, no raw candles); output is validated against payload numbers (no invented figures, no BUY/SELL, no accumulation claims, six required sections); any failure falls back to the deterministic report and records why.
+- **88 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, and clean-clone demo tests.
 
 ## Quick start
 
 ```bash
 node --version   # >= 24 (uses built-in node:sqlite, no native deps)
-npm install
-npm test         # build + 78 tests (node:test, built-in)
+npm ci
+npm test         # build + 88 tests
+npm run demo     # reproducible demo: rebuilds DB from shipped data/raw, no API key needed
 npm run build
 node dist/src/cli.js init
-node dist/src/cli.js scan --limit 5   # discover + ingest (respects ~30 req/min)
-node dist/src/cli.js excavate <pool-address>
-node dist/src/cli.js compare <signal-id>
-node dist/src/cli.js evaluate
-node dist/src/cli.js replay <signal-id>
-node dist/src/cli.js report <signal-id>
-node dist/src/cli.js report <signal-id> --llm   # LLM-narrated (needs LLM_API_KEY) or deterministic fallback
-node dist/src/cli.js serve                      # read-only web dashboard at http://127.0.0.1:3000
+node dist/src/cli.js scan --limit 5            # discover + ingest (respects ~30 req/min)
+node dist/src/cli.js excavate <pool-address>   # detect historical signals
+node dist/src/cli.js compare <signal-id>       # historical pattern matches
+node dist/src/cli.js evaluate                  # 7d/14d outcomes
+node dist/src/cli.js replay <signal-id>        # point-in-time reconstruction proof
+node dist/src/cli.js report <signal-id>        # deterministic Field Report
+node dist/src/cli.js serve                     # read-only dashboard at http://127.0.0.1:3000
 node dist/src/cli.js status
+node dist/src/cli.js ingest <pool-address> --timeframe hour
+node dist/src/cli.js excavate <pool-address> --timeframe hour
+node dist/src/cli.js evaluate --timeframe hour # 24h / 72h outcomes
 ```
 
-Or `npm run demo` for the reproducible demo (see [DEMO.md](DEMO.md)).
+See [DEMO.md](DEMO.md) for the guided demo, [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for the full method, [docs/API.md](docs/API.md) for CLI/config/API reference, [TEST-REPORT.md](TEST-REPORT.md) for verification evidence, and [CHANGELOG.md](CHANGELOG.md) for version history.
 
-## LLM reports (Phase 5)
+## Methodology honesty
 
-Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, default `https://coarena.ai/api/v1`, and `LLM_MODEL`, default `gpt-6-luna`) to enable `atlas report <id> --llm`. The LLM receives only the compact validated JSON payload (signal metrics, matches, survival stats, Wilson CI, limitations) — never raw candles — and its text is validated against the payload numbers (no invented numbers, no BUY/SELL, no accumulation claims); any failure falls back to the deterministic report. Without a key the system is fully operational: `--llm` prints the deterministic report and says so. One live call was verified 2026-12-10 with gpt-6-luna via Coarena (free tier); the validated report is at `examples/llm-field-report-signal-1.md` and stored in the `reports` table.
+- Signals mean *unusual turnover* — volume far above baseline with a small price move. That is **not** evidence of accumulation and says nothing about buyer/seller dominance; OHLCV alone cannot show that, and the reports say so.
+- No price prediction, no BUY/SELL, no trading. Survival rates describe the past under explicit rules, with Wilson CIs and sample sizes attached.
+- Missing data is never fabricated: incomplete history fails completeness gates or yields `INCONCLUSIVE`; historical liquidity is `null`, not estimated.
+- Hourly signals cluster heavily in volatile episodes (consecutive hours are not independent samples); daily matching still has a modest sample (46 signals). Similarity scores are explainable but low-information, and are flagged as such.
+- Trending/new pools are often only days old; minimum-history gates skip them honestly instead of inventing history.
 
-## CLI
+## Built during the hackathon
+
+Market Atlas was started on **10 Dec 2026** for the Superteam × CoinGecko Long Tail hackathon and built in the open in this repo: MVP core (10 Dec), full MVP with LLM reports + dashboard (v1.1.0), an independent end audit (verdict REJECT) whose HIGH + MEDIUM findings were fixed in v1.2.0, and hourly-candle support in v1.3.0. It is a separate project with its own codebase. The live database has accumulated since 10 Dec via scheduled scans.
+
+---
+
+## Reference
+
+### CLI
 
 | Command | Purpose |
 |---|---|
 | `atlas init` | Initialize database + migrations |
-| `atlas scan [--limit N] [--pages N]` | Discover trending + new pools, ingest candidates |
-| `atlas ingest <pool-address>` | Fetch historical daily OHLCV for one pool |
-| `atlas excavate <pool-address>` | Detect historical UNUSUAL_TURNOVER signals |
+| `atlas scan [--limit N] [--pages N] [--timeframe day\|hour]` | Discover trending + new pools, ingest candidates |
+| `atlas ingest <pool-address> [--timeframe day\|hour]` | Fetch historical OHLCV for one pool (default daily) |
+| `atlas excavate <pool-address> [--timeframe day\|hour]` | Detect historical UNUSUAL_TURNOVER signals |
 | `atlas compare <signal-id>` | Historical pattern matches |
-| `atlas evaluate` | Evaluate pending 7d / 14d outcomes |
+| `atlas evaluate [--timeframe day\|hour]` | Evaluate pending outcomes (daily 7d/14d, hourly 24h/72h; default daily) |
 | `atlas replay <signal-id>` | Reconstruct a signal from point-in-time data only |
 | `atlas report <signal-id> [--llm] [--out file]` | Field Report (deterministic Markdown, or LLM-narrated with `--llm`) |
 | `atlas serve [--port N] [--host H]` | Read-only web dashboard (default http://127.0.0.1:3000) |
-| `atlas status` | Ingestion + database health |
+| `atlas status [--timeframe day\|hour]` | Ingestion + database health, per-timeframe breakdown |
 | `atlas export <signal-id> [--out file]` | Evidence as JSON (default) or Markdown (`.md` out) |
 
-All commands accept `--json` for machine-readable output and exit non-zero on failure. The database path can be overridden with `ATLAS_DB` (used by the demo for the separate fixture DB).
+All commands accept `--json` for machine-readable output and exit non-zero on failure. `--timeframe` accepts only `day` or `hour` — anything else is a loud error. Compare/export/replay/report use the signal's own timeframe (a mismatched `--timeframe` on compare/export is rejected). Hourly and daily signals never mix in pattern matching. The database path can be overridden with `ATLAS_DB` (used by the demo for the separate fixture DB).
 
-## Configuration
+### LLM reports
 
-`atlas.config.json` — all thresholds live here, not in engine code: `minLiquidityUsd` (1000), `minCandles` (15), `minCompleteness` (0.8), `baselineDays` (14), `volumeAccelMultiplier` (3), `vlrMultiplier` (3), `priceChangeCapPct` (10), `survivalMinLiquidityUsd` (1000), `survivalMinVolumeUsd` (500), `survivalRelativeVolumePct` (10 — mean window volume must also clear 10% of the event-day volume), `evaluationWindowsDays` ([7, 14]), `dbBusyTimeoutMs` (5000). Config values are validated on load: out-of-range, wrong-type, or null values fail loudly instead of being coerced (see [docs/API.md](docs/API.md)). No API keys are needed for the public GeckoTerminal API; none are stored anywhere in this repo.
+Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, default `https://coarena.ai/api/v1`, and `LLM_MODEL`, default `gpt-6-luna`) to enable `atlas report <id> --llm`. The LLM receives only the compact validated JSON payload (signal metrics, matches, survival stats, Wilson CI, limitations) — never raw candles — and its text is validated against the payload numbers (no invented numbers, no BUY/SELL, no accumulation claims); any failure falls back to the deterministic report. Without a key the system is fully operational: `--llm` prints the deterministic report and says so. One live call was verified 2026-12-10 with gpt-6-luna via Coarena (free tier); the validated report is at `examples/llm-field-report-signal-1.md` and stored in the `reports` table.
 
-## Data model
+### Configuration
 
-SQLite (`data/market-atlas.db`, schema v1, migrations in `src/db.ts`, canonical SQL in `migrations/001_initial_schema.sql`): `pools` (unique network+address), `candles` (unique pool+timeframe+timestamp), `snapshots`, `signals`, `outcomes`, `reports`, `raw_responses` (full API responses preserved for audit; raw JSON files also under `data/raw/`). UTC timestamps, foreign keys on, WAL mode, transactions for multi-row writes.
+`atlas.config.json` — all thresholds live here, not in engine code: `minLiquidityUsd` (1000), `minCandles` (15), `minCompleteness` (0.8), `baselineDays` (14), `volumeAccelMultiplier` (3), `vlrMultiplier` (3), `priceChangeCapPct` (10), `survivalMinLiquidityUsd` (1000), `survivalMinVolumeUsd` (500), `survivalRelativeVolumePct` (10 — mean window volume must also clear 10% of the event-day volume), `evaluationWindowsDays` ([7, 14]), `dbBusyTimeoutMs` (5000), and per-timeframe period parameters under `timeframes` (day: baseline 14, windows [7, 14], minCandles 15; hour: baseline 168, windows [24, 72], minCandles 169 — the legacy daily fields are validated aliases of `timeframes.day`). Config values are validated on load: out-of-range, wrong-type, or null values fail loudly instead of being coerced (see [docs/API.md](docs/API.md)). No API keys are needed for the public GeckoTerminal API; none are stored anywhere in this repo.
 
-## Phase 0 findings (verified live 2026-12-10, preserved)
+### Data model
+
+SQLite (`data/market-atlas.db`, schema v2, migrations in `src/db.ts`, canonical SQL in `migrations/001_initial_schema.sql` + `migrations/002_hourly_timeframe.sql`): `pools` (unique network+address), `candles` (unique pool+timeframe+timestamp), `snapshots`, `signals` (unique pool+type+timeframe+detected_at), `outcomes` (`window_periods` = window in periods of the signal's timeframe), `reports`, `raw_responses` (full API responses preserved for audit; raw JSON files also under `data/raw/`). UTC timestamps, foreign keys on, WAL mode, transactions for multi-row writes.
+
+### Phase 0 findings (verified live 2026-12-10, preserved)
 
 1. **Historical liquidity does not exist in OHLCV.** Only the *current* `reserve_in_usd` snapshot is available. VLR (volume/liquidity) and its 14-day baseline therefore cannot be reconstructed from backfill. The engine computes VLR only when a liquidity snapshot existed at or before the event; otherwise VLR is `null` — never estimated, never proxied. Volume acceleration is the primary historical signal.
 2. **Trending/new pools are often days old** (a top trending pool had 2 daily candles). The 60–90-day window is unattainable for them; the engine enforces minimum-history and completeness gates and returns INCONCLUSIVE honestly instead of inventing history.
 3. **Public GeckoTerminal is keyless, ~30 req/min.** The client enforces ≥2.1s between calls, 15s timeout, exponential backoff on 429/5xx. A real OHLCV-shape bug was caught by the live smoke test (list nested under `data.attributes`) and fixed with a regression test.
 4. The CoinGecko Pro Analyst key is alive but **expires 31 Dec 2026** — nothing in this build depends on it.
 
-## Known limitations
+### Known limitations
 
-- Survival now requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (`survivalRelativeVolumePct`, added in v1.2.0). The live run's 10 windows still all evaluate SURVIVED under the stricter rule — post-event means ran 15.6–77.7% of event-day volume (closest margin: signal #1, 14d, 15.6% vs the 10% bar) — so the rule discriminates more in principle but did not flip any recorded outcome. The $1000 liquidity rule is unchanged.
-- VLR is null for all historical signals until daily snapshots accumulate over real operation.
-- Pattern matching currently has few historical samples (5 live signals); similarity scores are explainable but low-information. Wilson CIs are reported and flagged when n is small.
-- Daily candles only in this MVP (hourly endpoint exists in the client, unused by the CLI).
+- Survival requires mean volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (`survivalRelativeVolumePct`, since v1.2.0), plus the $1000 liquidity rule where snapshot data exists. With the broader pool set accumulated since, outcomes discriminate: 169 DEAD_END windows recorded by 14 Dec 2026.
+- VLR is null for historical signals unless a liquidity snapshot existed at or before the event (6 of 587 signals non-null as of 14 Dec 2026); snapshots accumulate over real operation (242 recorded).
+- Hourly signals cluster in volatile episodes; consecutive hours are not independent. Daily pattern matching has 46 live signals. Wilson CIs are reported and flagged when n is small.
+- Hourly history caps at ~1000 candles/pool (~41 days); pools younger than 169 hours cannot be excavated hourly.
 
-## Layout
+### Layout
 
 ```
-src/          config, db+migrations, gecko client, features, engine, replay, report, llm, web, cli, evaluate
+src/          config, timeframe, db+migrations, gecko client, features, engine, matches, replay, report, llm, web, cli, evaluate
 tests/        node:test suites + deterministic fixture generator
-scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB), rebuild-db-from-raw.mjs (rebuild the live DB from shipped data/raw, no live API calls)
+scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB), rebuild-db-from-raw.mjs (rebuild a working DB from shipped data/raw, no live API calls)
 web/          index.html (static single-page dashboard, no build step)
-docs/         API.md, METHODOLOGY.md
+docs/         API.md, METHODOLOGY.md, screenshots/
 examples/     live evidence + Field Reports (signal #1: deterministic + LLM-narrated), fixture evidence + report
-migrations/   001_initial_schema.sql
+migrations/   001_initial_schema.sql, 002_hourly_timeframe.sql
 ```
 
-## Acceptance status (2026-12-10, audit-fix v1.2.0)
+### Acceptance status (2026-12-12, hourly support v1.3.0)
 
-Live smoke test passed: 8 pools, 565 candles, 5 real UNUSUAL_TURNOVER signals, 10/10 outcome windows evaluated, replay reproduces signal #1, compare + report + export all work. Tests: 78/78 pass (37 at v1.1.0 + 41 new regression tests for the audit fixes; the v1.1.0 docs said "38" — the runner counts 37 test cases in that tree). One live LLM call verified (gpt-6-luna via Coarena free tier, request `chatcmpl-foYEU0et5HoKRsoJiu7rizWs`, validation 0 issues). `atlas serve` smoke-tested (overview + signal + report endpoints, index 200). The v1.1.0 end audit (verdict REJECT) is addressed in v1.2.0: H1/H2 + all MEDIUMs fixed, live DB re-excavated and re-evaluated under engine/eval 1.1.0 — the 5 signals are unchanged (identical evidence, only the version stamp moved) and all 10 outcomes remain SURVIVED under the stricter relative rule. `npm run demo` verified from a clean copy of the tree (no `data/*.db`): the live DB rebuilds from shipped `data/raw/*.json` and the demo exits 0. Full detail: [TEST-REPORT.md](TEST-REPORT.md). Pending: audit round 2.
+Hourly live verification passed: 5,221 hourly candles ingested across the 8 live pools, 184 hourly signals excavated, 345 hourly outcome windows evaluated (85.8% survival, conclusive), daily data verified byte-identical before/after (daily outcomes still stamped atlas-eval/1.1.0 — not churned by the 1.2.0 bump). Tests: 88/88 pass. `npm run demo` verified from a clean copy (rebuild reproduces the live DB incl. hourly rows, exit 0).
+
+#### Previously (2026-12-10, audit-fix v1.2.0)
+
+Live smoke test passed: 8 pools, 565 candles, 5 real UNUSUAL_TURNOVER signals, 10/10 outcome windows evaluated, replay reproduces signal #1, compare + report + export all work. Tests: 78/78 pass (37 at v1.1.0 + 41 new regression tests for the audit fixes; the v1.1.0 docs said "38" — the runner counts 37 test cases in that tree). One live LLM call verified (gpt-6-luna via Coarena free tier, request `chatcmpl-foYEU0et5HoKRsoJiu7rizWs`, validation 0 issues). `atlas serve` smoke-tested (overview + signal + report endpoints, index 200). The v1.1.0 end audit (verdict REJECT) is addressed in v1.2.0: H1/H2 + all MEDIUMs fixed, live DB re-excavated and re-evaluated under engine/eval 1.1.0 — the 5 signals are unchanged (identical evidence, only the version stamp moved) and all 10 outcomes remain SURVIVED under the stricter relative rule. `npm run demo` verified from a clean copy of the tree (no `data/*.db`): the live DB rebuilds from shipped `data/raw/*.json` and the demo exits 0. Full detail: [TEST-REPORT.md](TEST-REPORT.md).

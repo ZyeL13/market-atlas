@@ -18,11 +18,14 @@
  *   filename's ISO prefix (clone-independent; file mtimes are not preserved
  *   by git). Error bodies (429s, `{status: ...}`) are skipped and counted.
  * - Candles: from OHLCV files, mapped to pools via meta.base.address
- *   (base-token mint, unique across the 8 pools). Duplicates across
- *   re-fetched files are ignored by the UNIQUE (pool_id, timeframe, timestamp)
- *   constraint, exactly as live ingestion does.
- * - Signals: detection runs per pool in candle-count-desc / address-asc
- *   order, which reproduces the live DB's signal ids 1-5.
+ *   (base-token mint, unique across the 8 pools). The timeframe is inferred
+ *   from candle spacing (3600s = hour, 86400s = day; raw filenames before
+ *   v1.3.0 did not record it). Duplicates across re-fetched files are
+ *   ignored by the UNIQUE (pool_id, timeframe, timestamp) constraint,
+ *   exactly as live ingestion does.
+ * - Signals: detection runs daily first, then hourly, per pool in
+ *   candle-count-desc / address-asc order, which reproduces the live DB's
+ *   daily signal ids 1-5 followed by the hourly signals.
  * - Outcomes: evaluated for every elapsed window under the current rules.
  *
  * Guard: ATLAS_DB must be explicitly set, and the target must be empty/new
@@ -137,30 +140,40 @@ for (const name of files) {
     skipped++;
     continue;
   }
+  // Timeframe from candle spacing: hourly files have 3600s between candles,
+  // daily files 86400s. Anything else is not a shape we can trust — skip it.
+  const deltas = rows.slice(1).map((c, i) => c.timestamp - rows[i].timestamp).sort((a, b) => a - b);
+  const medianDelta = deltas.length ? deltas[Math.floor(deltas.length / 2)] : null;
+  const timeframe = medianDelta === 3600 ? "hour" : medianDelta === 86400 ? "day" : null;
+  if (!timeframe) { skipped++; continue; }
   candlesNew += insertCandles(db, rows.map((c) => ({
-    pool_id: pool.id, timeframe: "day", timestamp: c.timestamp, open: c.open, high: c.high,
-    low: c.low, close: c.close, volume: c.volume, source: "geckoterminal/ohlcv/day", ingested_at: utcNow(),
+    pool_id: pool.id, timeframe, timestamp: c.timestamp, open: c.open, high: c.high,
+    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: utcNow(),
   })));
   ohlcvFiles++;
 }
 
-// Detection, in candle-count-desc / address-asc order (reproduces live signal ids).
-const poolsWithCandles = [...poolsByAddress.values()]
-  .map((pool) => ({ pool, n: getCandles(db, pool.id, "day").length }))
-  .filter((p) => p.n >= config.minCandles)
-  .sort((a, b) => b.n - a.n || (a.pool.pool_address < b.pool.pool_address ? -1 : 1));
+// Detection: daily first (reproduces live daily signal ids 1-5), then hourly,
+// each in candle-count-desc / address-asc order.
 let signalsNew = 0;
-for (const { pool } of poolsWithCandles) {
-  const candles = getCandles(db, pool.id, "day");
-  const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id);
-  const detected = detectSignals(pool.pool_address, candles, snaps, config);
-  for (const d of detected) {
-    insertSignal(db, {
-      pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", detected_at: d.detectedAt,
-      baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
-      evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow(),
-    });
-    signalsNew++;
+for (const timeframe of ["day", "hour"]) {
+  const minCandles = config.timeframes[timeframe].minCandles;
+  const poolsWithCandles = [...poolsByAddress.values()]
+    .map((pool) => ({ pool, n: getCandles(db, pool.id, timeframe).length }))
+    .filter((p) => p.n >= minCandles)
+    .sort((a, b) => b.n - a.n || (a.pool.pool_address < b.pool.pool_address ? -1 : 1));
+  for (const { pool } of poolsWithCandles) {
+    const candles = getCandles(db, pool.id, timeframe);
+    const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id);
+    const detected = detectSignals(pool.pool_address, candles, snaps, config, timeframe);
+    for (const d of detected) {
+      insertSignal(db, {
+        pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe, detected_at: d.detectedAt,
+        baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
+        evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow(),
+      });
+      signalsNew++;
+    }
   }
 }
 
