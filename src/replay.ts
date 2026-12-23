@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
-import { getCandles, getPoolById, getSignalById, getOutcomes, parseEvidence, snapshotAtOrBefore } from "./db.js";
+import { computeOutcomeFingerprint, getCandles, getPoolById, getSignalById, getOutcomes, parseEvidence, snapshotAtOrBefore } from "./db.js";
 import { computeFeatures } from "./features.js";
-import { detectSignals, matchPatterns, type MatchCandidate } from "./engine.js";
+import { detectSignals, finalObservedCandles, matchPatterns, type MatchCandidate } from "./engine.js";
+import { evaluationVersionEquivalent } from "./evaluate.js";
 
 /**
  * Evidence Replay — reconstruct a signal using ONLY data available at
@@ -23,10 +24,15 @@ export interface ReplayResult {
   reproduced: boolean;
   reproducedUnderCurrentConfig: boolean;
   configDrift: string[];
+  /** Legacy evidence: no thresholds were stored at detection time, so
+   * reproduction was judged under CURRENT config — explicitly labelled,
+   * never silently presented as stored-threshold reproduction. */
+  legacyEvidence: boolean;
+  thresholdsSource: "stored" | "legacy-current-config";
   featureAtDetection: ReturnType<typeof computeFeatures>[number] | null;
   thresholds: Record<string, number>;
   matchesAtDetectionTime: ReturnType<typeof matchPatterns>;
-  outcomes: { windowPeriods: number; windowDays: number; label: string; evaluatedAt: string }[];
+  outcomes: { windowPeriods: number; windowDays: number; label: string; evaluatedAt: string; stale: boolean }[];
   engineVersion: string;
   notes: string[];
 }
@@ -39,20 +45,15 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   const cutoff = signal.detected_at;
   const tf = parseTimeframe(signal.timeframe, "signal timeframe");
   const params = timeframeParams(config, tf);
-  const overlapSeconds = params.baselinePeriods * params.periodSeconds;
-
-  // Point-in-time data only, in the signal's own timeframe.
-  const candles = getCandles(db, pool.id, tf, cutoff);
-  const allSnapshots = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
-    .all(pool.id, cutoff) as unknown as import("./db.js").SnapshotRow[];
-  const features = computeFeatures(candles, allSnapshots, params.baselinePeriods, params.periodSeconds);
-  const featureAtDetection = features.find((f) => f.timestamp === cutoff) ?? null;
 
   // Judge reproduction under the thresholds STORED in the evidence (what
   // actually fired), and separately under current config. Drift between
-  // them is reported as drift, never as non-reproduction.
+  // them is reported as drift, never as non-reproduction. Legacy evidence
+  // without stored thresholds is judged under current config and labelled
+  // legacy — never silently treated as stored-threshold reproduction.
   const evidence = parseEvidence(signal.evidence_json, signalId);
   const stored = evidence.thresholds;
+  const legacyEvidence = stored === undefined;
   const storedConfig: AtlasConfig = stored ? {
     ...config,
     volumeAccelMultiplier: stored.volumeAccelMultiplier,
@@ -73,7 +74,21 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
     for (const [k, a, b] of pairs) if (a !== b) configDrift.push(`${k}: stored ${a} vs current config ${b}`);
   }
   const storedParams = timeframeParams(storedConfig, tf);
-  const featuresStored = computeFeatures(candles, allSnapshots, storedParams.baselinePeriods, storedParams.periodSeconds);
+  // Overlap exclusion uses the STORED baseline length when present (the
+  // baseline that actually fired), current config only for legacy rows.
+  const overlapSeconds = storedParams.baselinePeriods * params.periodSeconds;
+  // Point-in-time data only, in the signal's own timeframe, final-observed
+  // filtering identical to detection: a partial-observed candle supplies
+  // neither the target feature nor any baseline volume. Detection at
+  // detection time could only use the then-current period as complete at
+  // period end, so the observation horizon is cutoff + one period.
+  const candles = getCandles(db, pool.id, tf, cutoff);
+  const finalCandles = finalObservedCandles(candles, tf, cutoff + params.periodSeconds);
+  const allSnapshots = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
+    .all(pool.id, cutoff) as unknown as import("./db.js").SnapshotRow[];
+  const features = computeFeatures(finalCandles, allSnapshots, params.baselinePeriods, params.periodSeconds);
+  const featureAtDetection = features.find((f) => f.timestamp === cutoff) ?? null;
+  const featuresStored = computeFeatures(finalCandles, allSnapshots, storedParams.baselinePeriods, storedParams.periodSeconds);
   const featureStored = featuresStored.find((f) => f.timestamp === cutoff) ?? null;
   // Detection at detection time could only use the then-current period as
   // complete at period end; replay allows the event candle itself.
@@ -92,13 +107,17 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   for (const other of otherSignals) {
     // Same overlap exclusion as matches.ts buildCandidates: a same-pool
     // signal detected within one baseline window of the target overlaps its
-    // window and must not be a replay match (M4). Kept identical to
-    // matches.ts on purpose (baselinePeriods * periodSeconds for this tf).
+    // window and must not be a replay match (M4). Baseline length is the
+    // target's STORED baseline when present, as in matches.ts.
     if (other.pool_id === pool.id && Math.abs(other.detected_at - cutoff) <= overlapSeconds) continue;
-    const oc = getCandles(db, other.pool_id, tf, other.detected_at);
+    // Candidate features: final-observed filtering identical to detection
+    // (horizon = the candidate's own period end), baseline length = the
+    // target's stored baseline so both sides share one feature definition.
+    const oc = finalObservedCandles(
+      getCandles(db, other.pool_id, tf, other.detected_at), tf, other.detected_at + params.periodSeconds);
     const os = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
       .all(other.pool_id, other.detected_at) as unknown as import("./db.js").SnapshotRow[];
-    const of = computeFeatures(oc, os, params.baselinePeriods, params.periodSeconds).find((f) => f.timestamp === other.detected_at);
+    const of = computeFeatures(oc, os, storedParams.baselinePeriods, params.periodSeconds).find((f) => f.timestamp === other.detected_at);
     if (!of) continue;
     // Outcome known at cutoff only if the full window had elapsed by then.
     const outcomeKnown = (windowPeriods: number): string | null => {
@@ -114,19 +133,33 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
       timeframe: tf,
     });
   }
-  const matches = featureAtDetection ? matchPatterns(featureAtDetection, candidates) : [];
+  const targetFeature = featureStored ?? featureAtDetection;
+  const matches = targetFeature ? matchPatterns(targetFeature, candidates) : [];
   if (matches.some((m) => m.outcome7d === null || m.outcome14d === null)) {
     notes.push("Some matches show a null outcome: either their evaluation window had not fully elapsed by the detection-time cutoff (not yet knowable then), or it had elapsed but evaluation had not been run/stored.");
   }
+  if (legacyEvidence) notes.push("Legacy evidence: no thresholds were stored at detection time, so reproduction and match features above are judged under CURRENT config — this is not stored-threshold reproduction and config drift since detection cannot be distinguished from data drift for this signal.");
   if (configDrift.length) notes.push(`Config drift since detection (${configDrift.join("; ")}). Reproduction above is judged under the stored thresholds; under current config it ${reproducedUnderCurrentConfig ? "also reproduces" : "would NOT fire"}.`);
   if (!reproduced) notes.push("WARNING: the signal did NOT reproduce from cutoff data — investigate data or engine-version drift before trusting this replay.");
-  if (featureAtDetection?.vlr === null) notes.push("VLR was null at detection time: no liquidity snapshot existed at or before the event. See docs/METHODOLOGY.md — historical liquidity is not reconstructable from OHLCV.");
+  if (targetFeature?.vlr === null) notes.push("VLR was null at detection time: no liquidity snapshot existed at or before the event. See docs/METHODOLOGY.md — historical liquidity is not reconstructable from OHLCV.");
 
-  const outcomes = getOutcomes(db, signalId).map((o) => ({ windowPeriods: o.window_periods, windowDays: o.window_periods, label: o.outcome_label, evaluatedAt: o.evaluated_at }));
+  // Stored outcomes are flagged stale when their input fingerprint no
+  // longer matches current inputs/config (evaluate recomputes them).
+  const outcomes = getOutcomes(db, signalId).map((o) => {
+    const current = computeOutcomeFingerprint(db, signal, o.window_periods,
+      { ...config, evaluationVersion: o.evaluation_version });
+    const stale = !o.input_fingerprint || current === null || current !== o.input_fingerprint
+      || !evaluationVersionEquivalent(o.evaluation_version, config, tf);
+    return { windowPeriods: o.window_periods, windowDays: o.window_periods, label: o.outcome_label, evaluatedAt: o.evaluated_at, stale };
+  });
+  if (outcomes.some((o) => o.stale)) {
+    notes.push("Stored outcome(s) are STALE: their inputs or survival thresholds changed since evaluation — run `atlas evaluate` to recompute before trusting the label(s).");
+  }
   return {
     signalId, signalType: signal.signal_type, timeframe: tf, poolAddress: pool.pool_address,
     detectedAt: cutoff, detectedAtIso: new Date(cutoff * 1000).toISOString(), cutoffIso: new Date(cutoff * 1000).toISOString(),
     reproduced, reproducedUnderCurrentConfig, configDrift,
+    legacyEvidence, thresholdsSource: legacyEvidence ? "legacy-current-config" : "stored",
     featureAtDetection: featureStored ?? featureAtDetection,
     thresholds: {
       volumeAccelMultiplier: storedConfig.volumeAccelMultiplier, vlrMultiplier: storedConfig.vlrMultiplier,

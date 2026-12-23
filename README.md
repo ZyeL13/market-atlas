@@ -22,21 +22,21 @@ Market Atlas discovers overlooked Solana pools, reconstructs their trading histo
 4. **Evaluate** — what happened after similar events: 7d/14d windows (daily) and 24h/72h windows (hourly) labelled `SURVIVED` / `DEAD_END` / `INCONCLUSIVE`. Survival requires mean window volume to clear both a $500 floor and 10% of event-day volume. Missing data is `INCONCLUSIVE`, never `DEAD_END`; a price rise alone is never `SURVIVED`. Rates carry Wilson 95% confidence intervals over conclusive outcomes only.
 5. **Report** — deterministic Markdown Field Reports from stored evidence, plus optional LLM narration validated number-by-number against the deterministic payload, with automatic fallback. Any signal can be **replayed** from point-in-time data only — no look-ahead — to prove the detection was knowable at the time.
 
-## Live data (as of 23 Dec 2026, ~22:15 WIB, after v1.5.0 repair; packaging-time figures were 14 Dec)
+## Live data (as of 24 Dec 2026, ~03:30 WIB, after v1.6.0 re-excavate/evaluate; packaging-time figures were 14 Dec)
 
 The database accumulates continuously via a 6-hourly scan. At packaging time:
 
 | Metric | Value |
 |---|---:|
-| Pools tracked | 166 |
-| Candles stored | 72,537 (7,308 daily + 65,229 hourly) |
-| Liquidity snapshots | 1,848 |
-| Signals detected | 1,854 (130 daily in 96 episodes + 1,724 hourly in 416 episodes) |
-| Outcome windows evaluated | 3,551 (2,969 SURVIVED · 539 DEAD_END · 43 INCONCLUSIVE) |
-| VLR-acceleration coverage | 145/1,854 signals (7.8%) |
+| Pools tracked | 171 |
+| Candles stored | 74,937 (7,587 daily + 67,350 hourly) |
+| Liquidity snapshots | 1,888 |
+| Signals detected | 1,974 (134 daily in 100 episodes + 1,840 hourly in 438 episodes) |
+| Outcome windows evaluated | 3,767 (3,058 SURVIVED · 662 DEAD_END · 47 INCONCLUSIVE) |
+| VLR-acceleration coverage | 146/1,974 signals (7.4%) |
 | Raw API responses preserved | 1,000 (retention cap) |
 
-Survival by window, raw signals vs episodes vs null baseline (both recomputed under current rules; null = eligible non-signal candles in signal pools only, would-be signals excluded; v1.5.0): daily 7d raw **92.1%** / episodes **93.5%** / null **98.4%**; daily 14d **93.3% / 93.3% / 98.9%**; hourly 24h **83.9% / 75.9% / 88.0%**; hourly 72h **84.2% / 76.1% / 89.5%**. The null baseline still beats the signal at every window — partly mechanical (an ordinary candle's 10%-of-event survival bar is far lower than a spike's), partly selection. **Selection bias: pools enter from trending/new lists, so these are conditional survival rates among discovered pools; pools that died before trending are never observed.** These are measurements of what happened after past events under the stated rules — not predictions. Run `atlas honesty` for the full readout.
+Survival by window, raw signals vs episodes vs null baseline (both recomputed under current rules; null = eligible non-signal candles in signal pools only, would-be and stale signals excluded; v1.6.0): daily 7d raw **92.2%** / episodes **93.8%** / null **98.4%**; daily 14d **93.5% / 93.5% / 98.9%**; hourly 24h **81.3% / 74.2% / 86.4%**; hourly 72h **81.5% / 74.7% / 88.0%**. The null baseline still beats the signal at every window — partly mechanical (an ordinary candle's 10%-of-event survival bar is far lower than a spike's), partly selection. **Selection bias: pools enter from trending/new lists, so these are conditional survival rates among discovered pools; pools that died before trending are never observed.** These are measurements of what happened after past events under the stated rules — not predictions. Run `atlas honesty` for the full readout.
 
 ## How CoinGecko data is used
 
@@ -46,7 +46,7 @@ All market data comes from the public **CoinGecko Onchain / GeckoTerminal API** 
 - `GET /networks/solana/pools/{address}` — pool detail, current liquidity (`reserve_in_usd`) snapshots
 - `GET /networks/solana/pools/{address}/ohlcv/day` and `/ohlcv/hour` — historical candles (USD)
 
-The client respects the free tier: ≥2.1s between calls, 15s timeout, exponential backoff on 429/5xx, response-size caps. **Every raw API response is preserved** (SQLite `raw_responses` table + JSON files under `data/raw/`, retention-capped at the newest 200 files) as an audit store — a working database with pools, candles, signals, and outcomes rebuilds deterministically from the shipped raw files with no API calls (`scripts/rebuild-db-from-raw.mjs`), which is what makes the demo reproducible from a fresh clone. (The rebuild is a subset of the live DB once retention pruning has rotated older raw files out; it reproduces the full pipeline, not every accumulated row.)
+The client respects the free tier: ≥2.1s between calls, 15s timeout, exponential backoff on 429/5xx, response-size caps. **Every raw API response is preserved** (SQLite `raw_responses` table + JSON files under `data/raw/`, retention-capped at the newest 200 files this client created, tracked in a manifest — shipped/foreign files in `data/raw/` are never pruned, which is why the shipped set holds 251 files above the 200 cap) as an audit store — a working database with pools, candles, signals, and outcomes rebuilds deterministically from the shipped raw files with no API calls (`scripts/rebuild-db-from-raw.mjs`), which is what makes the demo reproducible from a fresh clone. (The rebuild is a subset of the live DB once retention pruning has rotated older raw files out; it reproduces the full pipeline, not every accumulated row.)
 
 One Phase 0 finding shaped the design: **OHLCV carries no historical liquidity** — only the current reserve snapshot exists. So volume acceleration is the primary historical signal, and VLR is computed only when a real snapshot existed at or before the event; otherwise it is recorded as `null`, never estimated or proxied. Snapshots accumulate with each scan, so VLR coverage grows over real operation (VLR-acceleration coverage is reported live by `atlas honesty`; see Live data table above, dated).
 
@@ -56,14 +56,14 @@ One Phase 0 finding shaped the design: **OHLCV carries no historical liquidity**
 - **CLI-first** (`atlas` commands below, all `--json`-capable), minimalist **read-only web dashboard** secondary (`atlas serve`, GET-only API over stored data).
 - **Deterministic core**: detection, matching, evaluation, confidence intervals, and replay are pure functions of stored data + `atlas.config.json` thresholds. Engine/evaluation versions are stamped on every signal/outcome.
 - **LLM as narrator only**: receives a compact validated JSON payload (≤12,000 chars, no raw candles); output is validated against payload numbers (no invented figures, no BUY/SELL, no accumulation claims, six required sections); any failure falls back to the deterministic report and records why.
-- **107 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, and clean-clone demo tests.
+- **130 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, and clean-clone demo tests.
 
 ## Quick start
 
 ```bash
 node --version   # >= 24 (uses built-in node:sqlite, no native deps)
 npm ci
-npm test         # build + 107 tests
+npm test         # build + 130 tests
 npm run demo     # reproducible demo: rebuilds DB from shipped data/raw, no API key needed
 npm run build
 node dist/src/cli.js init
@@ -89,7 +89,7 @@ See [DEMO.md](DEMO.md) for the guided demo, [docs/METHODOLOGY.md](docs/METHODOLO
 - Signals mean *unusual turnover* — volume far above baseline with a small price move. That is **not** evidence of accumulation and says nothing about buyer/seller dominance; OHLCV alone cannot show that, and the reports say so.
 - No price prediction, no BUY/SELL, no trading. Survival rates describe the past under explicit rules, with Wilson CIs and sample sizes attached.
 - Missing data is never fabricated: incomplete history fails completeness gates or yields `INCONCLUSIVE`; historical liquidity is `null`, not estimated.
-- Hourly signals cluster heavily in volatile episodes (1,656 hourly signals = 381 episodes at 23 Dec 2026); episode survival and a null baseline are reported alongside raw rates, and the null baseline currently beats the signal at every window (see Live data). Similarity scores are explainable but low-information, and are flagged as such.
+- Hourly signals cluster heavily in volatile episodes (1,840 hourly signals = 438 episodes at 24 Dec 2026); episode survival and a null baseline are reported alongside raw rates, and the null baseline currently beats the signal at every window (see Live data). Similarity scores are explainable but low-information, and are flagged as such.
 - Selection bias: pools are discovered via trending/new lists, so survival is conditional on discovery — pools that died before trending are never observed.
 - Trending/new pools are often only days old; minimum-history gates skip them honestly instead of inventing history.
 
@@ -131,7 +131,7 @@ Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, default `https://coarena.ai/ap
 
 ### Data model
 
-SQLite (`data/market-atlas.db`, schema v2, migrations in `src/db.ts`, canonical SQL in `migrations/001_initial_schema.sql` + `migrations/002_hourly_timeframe.sql`): `pools` (unique network+address), `candles` (unique pool+timeframe+timestamp), `snapshots`, `signals` (unique pool+type+timeframe+detected_at), `outcomes` (`window_periods` = window in periods of the signal's timeframe), `reports`, `raw_responses` (full API responses preserved for audit; raw JSON files also under `data/raw/`). UTC timestamps, foreign keys on, WAL mode, transactions for multi-row writes.
+SQLite (`data/market-atlas.db`, schema v4, migrations in `src/db.ts`, canonical SQL in `migrations/001`–`004`): `pools` (unique network+address), `candles` (unique pool+timeframe+timestamp), `snapshots`, `signals` (unique pool+type+timeframe+detected_at), `outcomes` (`window_periods` = window in periods of the signal's timeframe; `input_fingerprint` = hash of the exact inputs the outcome was derived from, stale outcomes recompute on mismatch), `reports`, `raw_responses` (full API responses preserved for audit; raw JSON files also under `data/raw/`). UTC timestamps, foreign keys on, WAL mode, transactions for multi-row writes.
 
 ### Phase 0 findings (verified live 2026-12-10, preserved)
 
@@ -156,12 +156,16 @@ scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB), 
 web/          index.html (static single-page dashboard, no build step)
 docs/         API.md, METHODOLOGY.md, screenshots/
 examples/     live evidence + Field Reports (signal #1: deterministic + LLM-narrated), fixture evidence + report
-migrations/   001_initial_schema.sql, 002_hourly_timeframe.sql, 003_excavation_log.sql
+migrations/   001_initial_schema.sql, 002_hourly_timeframe.sql, 003_excavation_log.sql, 004_outcome_fingerprint.sql
 ```
 
-### Acceptance status (2026-12-23, comprehensive fix v1.5.0)
+### Acceptance status (2026-12-24, residual fix v1.6.0)
 
-Full audit round 2 (`4f14be5`) fixed at mechanism level, not by enumerating triggers: candle finalization (upsert revisions; detection/evaluation/statistics use only final-observed periods — period elapsed AND observed after its end), evidence integrity (stale-signal retraction, evidence-change outcome invalidation, replay judged under stored thresholds with config drift reported, corrupt-row isolation), statistics honesty (null baseline in signal pools only with would-be signals excluded, same-rules recomputed lift, excavation coverage, null-liquidity is not an observation, distinct-period completeness), LLM validator as claim/number mechanism, ingestion/CLI/config robustness, web hardening. Live repair (backup first): 363 daily + 882 hourly frozen-partial candles across 155/153 pools re-fetched, 431 + 868 candle values revised, 8 hourly signals retracted, signals 1,786 → 1,854 after deeper history, outcomes 3,484 → 3,551, elapsed windows missing an outcome 0. Null baseline still beats the signal at every window (see Live data) — reported as-is, thresholds untouched. Tests: 107/107 pass. Not yet pushed to GitHub (awaiting operator go-ahead).
+Re-audit of v1.5.0 (`4a313c4`, PASS WITH WARNINGS, no HIGH) residuals fixed at mechanism level: provenance (partial-observed candles never final on any path — rebuild stamps fetch time from raw filenames, live ingest stamps fetch-start, partial revisions never overwrite final rows, compare/replay use final-observed filtering), stale state (outcome input fingerprints, schema v4 — any candle/snapshot/threshold revision recomputes stored outcomes; insufficient-history excavate retracts; stale signals excluded from raw and null; excavation coverage freshness), LLM validator redesigned as a sentence-level allowlist (anything outside safe descriptive patterns over payload facts falls back to the deterministic report; unicode-normalized; every quantitative expression must trace to the payload), plus LOW residuals (manifest-only raw prune, fixture/rebuild guards over all tables, private-IP base URLs rejected, web rate limit, future candles rejected, test-skip fails the suite). Live: backup first, re-excavate retracted 0 stale, evaluate stamped all outcome fingerprints (outcomes 3,761 → 3,767 from newly elapsed windows), elapsed windows missing an outcome 0. Shipped-raw rebuild re-measured under v1.6.0: 29 pools / 13,971 candles / 106 snapshots / 526 signals (24 daily + 502 hourly) / 1,051 outcomes, signal #1 reproduced, 51 partial-observed candles stay non-final. Null baseline still beats the signal at every window (see Live data). Tests: 130/130 pass. Not yet pushed to GitHub (awaiting operator go-ahead).
+
+### Previously (2026-12-23, comprehensive fix v1.5.0)
+
+Full audit round 2 (`4f14be5`) fixed at mechanism level, not by enumerating triggers: candle finalization (upsert revisions; detection/evaluation/statistics use only final-observed periods — period elapsed AND observed after its end), evidence integrity (stale-signal retraction, evidence-change outcome invalidation, replay judged under stored thresholds with config drift reported, corrupt-row isolation), statistics honesty (null baseline in signal pools only with would-be signals excluded, same-rules recomputed lift, excavation coverage, null-liquidity is not an observation, distinct-period completeness), LLM validator as claim/number mechanism, ingestion/CLI/config robustness, web hardening. Live repair (backup first): 363 daily + 882 hourly frozen-partial candles across 155/153 pools re-fetched, 431 + 868 candle values revised, 8 hourly signals retracted, signals 1,786 → 1,854 after deeper history, outcomes 3,484 → 3,551, elapsed windows missing an outcome 0. Null baseline still beats the signal at every window (see Live data) — reported as-is, thresholds untouched. Tests: 107/107 pass. Pushed to GitHub 2026-12-23 as commit `4a313c4`.
 
 ### Previously (2026-12-23, statistics + ops v1.4.0)
 

@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, windowLabel } from "./timeframe.js";
-import { getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
+import { computeOutcomeFingerprint, getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
 import { patternStats } from "./engine.js";
+import { evaluationVersionEquivalent } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
 
@@ -16,11 +17,15 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   if (!signal) throw new Error(`signal not found: ${signalId}`);
   const pool = getPoolById(db, signal.pool_id);
   const evidence = parseEvidence(signal.evidence_json, signalId);
+  // Legacy evidence carries no stored thresholds: current config is shown
+  // only as a labelled fallback, never as "threshold at detection" fact.
+  const legacy = evidence.thresholds === undefined;
   const thr = evidence.thresholds ?? {
     volumeAccelMultiplier: config.volumeAccelMultiplier, vlrMultiplier: config.vlrMultiplier,
     priceChangeCapPct: config.priceChangeCapPct, minCompleteness: config.minCompleteness,
     minBaselineCandles: timeframeParams(config, parseTimeframe(signal.timeframe)).baselinePeriods,
   };
+  const thrNote = legacy ? "; legacy evidence — current config, not stored at detection" : "";
   const replay = replaySignal(db, signalId, config);
   const outcomes = getOutcomes(db, signalId);
   const stats = patternStats(outcomes.map((o) => o.outcome_label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
@@ -28,7 +33,11 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   const tf = parseTimeframe(signal.timeframe, "signal timeframe");
   const params = timeframeParams(config, tf);
   const per = tf === "day" ? "daily" : "hourly";
-  const baselineLabel = tf === "day" ? `${params.baselinePeriods}-day` : `${params.baselinePeriods}-hour`;
+  // Baseline label from the STORED evidence (stored baseline length; for
+  // legacy rows the stored baselineCount), not current config.
+  const baselinePeriodsLabel = evidence.thresholds?.minBaselineCandles
+    ?? (f.baselineCount > 0 ? f.baselineCount : thr.minBaselineCandles);
+  const baselineLabel = tf === "day" ? `${baselinePeriodsLabel}-day` : `${baselinePeriodsLabel}-hour`;
   const date = tf === "day"
     ? new Date(signal.detected_at * 1000).toISOString().slice(0, 10)
     : new Date(signal.detected_at * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -39,6 +48,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push(`# Field Report — Signal #${signal.id} (${signal.signal_type})`);
   lines.push("");
   lines.push(`Pool: ${pool?.pool_address ?? "?"} (${pool?.base_token_symbol ?? "?"} / ${pool?.quote_token_symbol ?? "?"}) · Network: ${pool?.network ?? "?"} · Event date: ${date} · Timeframe: ${tf} · Engine: ${signal.engine_version}`);
+  if (legacy) lines.push("Legacy evidence: this signal predates stored thresholds — every threshold below is current config shown for reference, NOT the threshold at detection, and reproduction is judged under current config.");
   lines.push("");
   lines.push("## 1. Investigation Summary");
   lines.push("");
@@ -48,12 +58,12 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("");
   lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} volume: $${f.volume.toFixed(2)}`);
   lines.push(`- ${baselineLabel} rolling volume baseline (prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)`);
-  lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold at detection: ${thr.volumeAccelMultiplier}x)`);
-  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold at detection: |change| < ${thr.priceChangeCapPct}%)`);
+  lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold at detection: ${thr.volumeAccelMultiplier}x${thrNote})`);
+  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold at detection: |change| < ${thr.priceChangeCapPct}%${thrNote})`);
   lines.push(`- Volatility (high-low)/open: ${fmt(f.volatilityPct)}%`);
   lines.push(`- VLR (volume/liquidity): ${fmt(f.vlr, 4)}${f.vlr === null ? " — no liquidity snapshot existed at or before the event" : ""}`);
-  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold at detection: ${thr.vlrMultiplier}x, only when liquidity data exists)`);
-  lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold at detection: ${(thr.minCompleteness * 100).toFixed(0)}%)`);
+  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold at detection: ${thr.vlrMultiplier}x, only when liquidity data exists${thrNote})`);
+  lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold at detection: ${(thr.minCompleteness * 100).toFixed(0)}%${thrNote})`);
   lines.push(`- ${evidence.liquidityNote}`);
   lines.push("");
   lines.push("## 3. Historical Comparisons");
@@ -75,7 +85,13 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
     for (const o of outcomes) {
       let reason = "(stored outcome metrics corrupt — re-run atlas evaluate)";
       try { const m = JSON.parse(o.observed_metrics_json) as { reason?: unknown }; if (typeof m.reason === "string") reason = m.reason; } catch { /* keep corrupt note */ }
-      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}** — ${reason}`);
+      // Flag outcomes whose input fingerprint no longer matches current
+      // inputs/config instead of presenting the stale label as current.
+      const current = computeOutcomeFingerprint(db, signal, o.window_periods,
+        { ...config, evaluationVersion: o.evaluation_version });
+      const stale = !o.input_fingerprint || current === null || current !== o.input_fingerprint
+        || !evaluationVersionEquivalent(o.evaluation_version, config, tf);
+      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}**${stale ? " (STALE — inputs/thresholds changed since evaluation; run `atlas evaluate` to recompute)" : ""} — ${reason}`);
     }
     lines.push("");
     lines.push("Each window above is one observation of THIS signal; windows are not pooled into a survival rate (that would mix horizons). Population rates below are the defensible aggregate.");

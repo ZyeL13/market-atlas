@@ -1,11 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
-import type { AtlasConfig } from "./config.js";
-import { parseTimeframe, type Timeframe } from "./timeframe.js";
+import { DEFAULT_CONFIG, timeframeParams, type AtlasConfig } from "./config.js";
+import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -169,6 +170,14 @@ CREATE TABLE IF NOT EXISTS excavation_log (
 );
 `;
 
+/** Migration 004 — outcome input fingerprint (schema v4, v1.6.0): hash of
+ * every input an outcome was computed from (event + window candles incl.
+ * final-observed status, snapshots, survival thresholds, evaluation
+ * version/windows). Nullable: pre-v4 rows carry NULL and are recomputed
+ * once by the next evaluate, which stamps the fingerprint. Applied as a
+ * column-presence check in openDb (SQLite has no ADD COLUMN IF NOT EXISTS). */
+const MIGRATION_004 = `ALTER TABLE outcomes ADD COLUMN input_fingerprint TEXT;`;
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -234,6 +243,9 @@ export interface OutcomeRow {
   outcome_label: string;
   observed_metrics_json: string;
   evaluation_version: string;
+  /** Hash of the inputs this outcome was computed from (schema v4).
+   * NULL on pre-v4 rows: evaluate recomputes those once and stamps it. */
+  input_fingerprint: string | null;
 }
 
 export function utcNow(): string {
@@ -269,6 +281,8 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
     db.exec("PRAGMA foreign_keys = ON;");
   }
   db.exec(MIGRATION_003);
+  const outcomeCols = db.prepare("PRAGMA table_info(outcomes)").all() as unknown as { name: string }[];
+  if (!outcomeCols.some((c) => c.name === "input_fingerprint")) db.exec(MIGRATION_004);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
@@ -297,6 +311,9 @@ export function recordExcavation(db: DatabaseSync, poolId: number, timeframe: Ti
  * error (callers isolate per-signal) instead of a bare TypeError. */
 export interface ParsedEvidence {
   feature: { volume: number; volumeBaseline: number | null; volumeAccel: number | null; priceChangePct: number | null; volatilityPct: number | null; vlr: number | null; vlrAccel: number | null; completeness: number; baselineCount: number; timestamp?: number };
+  /** Absent on legacy rows predating stored thresholds: any threshold
+   * shown for those comes from current config, NOT detection time, and
+   * must be labelled legacy wherever displayed (derive: !thresholds). */
   thresholds?: { volumeAccelMultiplier: number; vlrMultiplier: number; priceChangeCapPct: number; minCompleteness: number; minBaselineCandles: number };
   liquidityNote: string; interpretation: string;
   [k: string]: unknown;
@@ -307,13 +324,30 @@ export function parseEvidence(json: string, signalId?: number): ParsedEvidence {
   const e = ev as ParsedEvidence;
   const f = e?.feature as ParsedEvidence["feature"] | undefined;
   const numOrNull = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v));
-  if (!e || typeof e !== "object" || !f || typeof f !== "object"
-    || typeof f.volume !== "number" || !Number.isFinite(f.volume)
+  if (!e || typeof e !== "object" || Array.isArray(e) || !f || typeof f !== "object"
+    || typeof f.volume !== "number" || !Number.isFinite(f.volume) || f.volume < 0
     || !numOrNull(f.volumeBaseline) || !numOrNull(f.volumeAccel) || !numOrNull(f.priceChangePct)
     || !numOrNull(f.volatilityPct) || !numOrNull(f.vlr) || !numOrNull(f.vlrAccel)
     || typeof f.completeness !== "number" || !Number.isFinite(f.completeness)
-    || typeof f.baselineCount !== "number") {
+    || typeof f.baselineCount !== "number" || !Number.isInteger(f.baselineCount) || f.baselineCount < 0) {
     throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: missing/invalid feature fields`);
+  }
+  // Thresholds, when present, must be sane numbers: a corrupt thresholds
+  // object is corrupt evidence (counted/reported as such), never rendered
+  // as "xx" / "NaN%" or fed into replay drift math. Absent thresholds are
+  // legacy evidence (labelled by callers), not corruption.
+  const t = (e as { thresholds?: unknown }).thresholds;
+  if (t !== undefined) {
+    const th = t as Record<string, unknown> | null;
+    const pos = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0;
+    if (!th || typeof th !== "object" || Array.isArray(th)
+      || !pos(th.volumeAccelMultiplier) || !pos(th.vlrMultiplier) || !pos(th.priceChangeCapPct)
+      || typeof th.minCompleteness !== "number" || !Number.isFinite(th.minCompleteness)
+      || th.minCompleteness <= 0 || th.minCompleteness > 1
+      || typeof th.minBaselineCandles !== "number" || !Number.isInteger(th.minBaselineCandles)
+      || th.minBaselineCandles < 1) {
+      throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: invalid thresholds`);
+    }
   }
   if (typeof e.liquidityNote !== "string") e.liquidityNote = "";
   if (typeof e.interpretation !== "string") e.interpretation = "";
@@ -350,13 +384,47 @@ export function getPoolById(db: DatabaseSync, id: number): PoolRow | undefined {
   return db.prepare("SELECT * FROM pools WHERE id = ?").get(id) as PoolRow | undefined;
 }
 
+/** True when a candle revision was OBSERVED at/after its period end, i.e.
+ * it can be the finalized candle. Observed before period end (or with an
+ * unparseable ingested_at) = partial-observed, never final evidence. */
+export function isFinalObservedRevision(timestamp: number, timeframe: Timeframe, ingestedAt: string): boolean {
+  const ing = Date.parse(ingestedAt) / 1000;
+  return Number.isFinite(ing) && ing >= timestamp + PERIOD_SECONDS[timeframe];
+}
+
 /** Insert candles; REVISED values for an existing period overwrite the
  * stored row (candle finalization: a partial in-progress candle first seen
  * mid-period must converge to its finalized values on re-ingest, never
- * freeze). Returns # newly inserted (revisions do not count as new). */
+ * freeze) — with one hard exception: a PARTIAL-observed revision
+ * (ingested_at before period end) must never overwrite a FINAL-observed
+ * stored row. A stale partial value re-ingested later (rebuild from an old
+ * raw file, boundary-crossing fetch) would otherwise launder itself into
+ * final evidence. Final-over-partial and final-over-final revisions still
+ * overwrite; partial-over-partial keeps the newest partial.
+ *
+ * Duplicate rows for one period inside a single batch are resolved
+ * deterministically BEFORE writing: final-observed beats partial, then
+ * latest ingested_at, then last in the batch. Returns # newly inserted
+ * (revisions and rejected partial-over-final rows do not count as new). */
 export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]): number {
+  const byKey = new Map<string, { row: Omit<CandleRow, "id">; index: number }>();
+  candles.forEach((c, index) => {
+    const tf = parseTimeframe(c.timeframe, "candle timeframe");
+    const key = `${c.pool_id}|${tf}|${c.timestamp}`;
+    const prev = byKey.get(key);
+    if (!prev) { byKey.set(key, { row: c, index }); return; }
+    const rank = (r: Omit<CandleRow, "id">): [number, number] => [
+      isFinalObservedRevision(r.timestamp, tf, r.ingested_at) ? 1 : 0,
+      Number.isFinite(Date.parse(r.ingested_at)) ? Date.parse(r.ingested_at) : -Infinity,
+    ];
+    const [pf, pi] = rank(prev.row);
+    const [nf, ni] = rank(c);
+    if (nf > pf || (nf === pf && ni >= pi)) byKey.set(key, { row: c, index });
+  });
+  const rows = [...byKey.values()].map((v) => v.row)
+    .sort((a, b) => a.pool_id - b.pool_id || a.timeframe.localeCompare(b.timeframe) || a.timestamp - b.timestamp);
   let inserted = 0;
-  const exists = db.prepare("SELECT 1 FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp = ?");
+  const existing = db.prepare("SELECT ingested_at FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp = ?");
   const stmt = db.prepare(`INSERT INTO candles
     (pool_id, timeframe, timestamp, open, high, low, close, volume, source, ingested_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -366,10 +434,15 @@ export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]
       source = excluded.source, ingested_at = excluded.ingested_at`);
   db.exec("BEGIN IMMEDIATE");
   try {
-    for (const c of candles) {
-      const isNew = !exists.get(c.pool_id, c.timeframe, c.timestamp);
+    for (const c of rows) {
+      const tf = parseTimeframe(c.timeframe, "candle timeframe");
+      const prev = existing.get(c.pool_id, c.timeframe, c.timestamp) as unknown as { ingested_at: string } | undefined;
+      if (prev && isFinalObservedRevision(c.timestamp, tf, prev.ingested_at)
+        && !isFinalObservedRevision(c.timestamp, tf, c.ingested_at)) {
+        continue; // partial revision must not overwrite final-observed row
+      }
       stmt.run(c.pool_id, c.timeframe, c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.source, c.ingested_at);
-      if (isNew) inserted++;
+      if (!prev) inserted++;
     }
     db.exec("COMMIT");
   } catch (e) {
@@ -480,15 +553,98 @@ export function listAllSignals(db: DatabaseSync, timeframe?: Timeframe): SignalR
   return db.prepare("SELECT * FROM signals ORDER BY detected_at ASC, id ASC").all() as unknown as SignalRow[];
 }
 
-export function upsertOutcome(db: DatabaseSync, o: Omit<OutcomeRow, "id" | "window_periods"> & { window_periods?: number }): number {
+/**
+ * Outcome input fingerprint: SHA-256 over everything an outcome label
+ * depends on — signal identity/event volume, the event candle, every
+ * window candle (values, timestamps, ingested_at + final-observed status),
+ * every snapshot in the window, the survival thresholds, the evaluation
+ * version and the configured windows. Any revision to those inputs (a
+ * window candle finalized to different values, a late snapshot, a
+ * threshold config change under the same evaluation version) changes the
+ * fingerprint, which is how evaluate/report know a stored outcome is
+ * stale. Final-observed status is period-relative (ingested_at vs period
+ * end), never now-relative, so the fingerprint is stable over time.
+ */
+export function fingerprintOutcomeInputs(args: {
+  poolId: number; timeframe: Timeframe; detectedAt: number; eventVolume: number;
+  windowPeriods: number; eventCandle: CandleRow | null;
+  windowCandles: CandleRow[]; snapshots: SnapshotRow[]; config: AtlasConfig;
+}): string {
+  const { config, timeframe } = args;
+  const candleTuple = (c: CandleRow) => [
+    c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.ingested_at,
+    isFinalObservedRevision(c.timestamp, timeframe, c.ingested_at),
+  ];
+  const canonical = {
+    v: 1,
+    poolId: args.poolId, timeframe, detectedAt: args.detectedAt,
+    eventVolume: args.eventVolume, windowPeriods: args.windowPeriods,
+    evaluationWindowsPeriods: timeframeParams(config, timeframe).evaluationWindowsPeriods,
+    evaluationVersion: config.evaluationVersion,
+    thresholds: {
+      survivalMinVolumeUsd: config.survivalMinVolumeUsd,
+      survivalRelativeVolumePct: config.survivalRelativeVolumePct,
+      survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
+      minCompleteness: config.minCompleteness,
+    },
+    eventCandle: args.eventCandle ? candleTuple(args.eventCandle) : null,
+    windowCandles: [...args.windowCandles].sort((a, b) => a.timestamp - b.timestamp).map(candleTuple),
+    snapshots: [...args.snapshots].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
+      .map((s) => [s.timestamp, s.liquidity_usd, s.volume_24h, s.price_usd, s.ingested_at]),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+/** Load the outcome inputs for one signal/window from the DB and fingerprint
+ * them under `config`. Returns null when the signal or its evidence is
+ * missing/corrupt (no trustworthy fingerprint can be formed). */
+export function computeOutcomeFingerprint(
+  db: DatabaseSync, signal: SignalRow, windowPeriods: number, config: AtlasConfig,
+): string | null {
+  let eventVolume: number;
+  try { eventVolume = parseEvidence(signal.evidence_json, signal.id).feature.volume; }
+  catch { return null; }
+  const tf = parseTimeframe(signal.timeframe, "signal timeframe");
+  const windowEnd = signal.detected_at + windowPeriods * PERIOD_SECONDS[tf];
+  const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC")
+    .all(signal.pool_id, tf, signal.detected_at, windowEnd) as unknown as CandleRow[];
+  const snapshots = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
+    .all(signal.pool_id, signal.detected_at, windowEnd) as unknown as SnapshotRow[];
+  return fingerprintOutcomeInputs({
+    poolId: signal.pool_id, timeframe: tf, detectedAt: signal.detected_at, eventVolume,
+    windowPeriods,
+    eventCandle: candles.find((c) => c.timestamp === signal.detected_at) ?? null,
+    windowCandles: candles.filter((c) => c.timestamp > signal.detected_at),
+    snapshots, config,
+  });
+}
+
+export function upsertOutcome(
+  db: DatabaseSync,
+  o: Omit<OutcomeRow, "id" | "window_periods" | "input_fingerprint"> & { window_periods?: number; input_fingerprint?: string | null },
+): number {
   const windowPeriods = o.window_periods ?? o.evaluation_window_days;
-  const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+  // Stamp the fingerprint of the inputs as they stand at write time when
+  // the caller did not supply one (evaluate supplies its own, computed
+  // under the live config). Direct writers get default-config thresholds
+  // with the row's own evaluation version; if the live config later
+  // differs, evaluate sees the mismatch and recomputes once. An explicit
+  // null stays null (legacy row simulation / unknown provenance).
+  let fingerprint = o.input_fingerprint;
+  if (fingerprint === undefined) {
+    const signal = getSignalById(db, o.signal_id);
+    fingerprint = signal
+      ? computeOutcomeFingerprint(db, signal, windowPeriods, { ...DEFAULT_CONFIG, evaluationVersion: o.evaluation_version })
+      : null;
+  }
+  const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version, input_fingerprint)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(signal_id, window_periods) DO UPDATE SET
       evaluation_window_days = excluded.evaluation_window_days,
       evaluated_at = excluded.evaluated_at, outcome_label = excluded.outcome_label,
-      observed_metrics_json = excluded.observed_metrics_json, evaluation_version = excluded.evaluation_version`)
-    .run(o.signal_id, windowPeriods, windowPeriods, o.evaluated_at, o.outcome_label, o.observed_metrics_json, o.evaluation_version);
+      observed_metrics_json = excluded.observed_metrics_json, evaluation_version = excluded.evaluation_version,
+      input_fingerprint = excluded.input_fingerprint`)
+    .run(o.signal_id, windowPeriods, windowPeriods, o.evaluated_at, o.outcome_label, o.observed_metrics_json, o.evaluation_version, fingerprint);
   return Number(r.lastInsertRowid);
 }
 

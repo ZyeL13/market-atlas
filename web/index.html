@@ -49,21 +49,21 @@
     const s = o.survival;
     app.innerHTML = `
       <div class="cards">
-        <div class="card"><b>${o.pools}</b><span>pools tracked</span></div>
-        <div class="card"><b>${o.signals}</b><span>signals detected</span></div>
-        <div class="card"><b>${o.outcomes}</b><span>outcome windows evaluated</span></div>
-        <div class="card"><b>${o.candles}</b><span>candles stored (daily + hourly)</span></div>
-        <div class="card"><b>${s.survivalRate === null ? 'n/a' : pct(s.survivalRate)}</b><span>survival rate (conclusive only, n=${s.conclusive})</span></div>
-        <div class="card"><b>${o.raw_responses}</b><span>raw API responses preserved</span></div>
+        <div class="card"><b>${esc(String(o.pools))}</b><span>pools tracked</span></div>
+        <div class="card"><b>${esc(String(o.signals))}</b><span>signals detected</span></div>
+        <div class="card"><b>${esc(String(o.outcomes))}</b><span>outcome windows evaluated</span></div>
+        <div class="card"><b>${esc(String(o.candles))}</b><span>candles stored (daily + hourly)</span></div>
+        <div class="card"><b>${esc(String(s.survivalRate === null ? 'n/a' : pct(s.survivalRate)))}</b><span>survival rate (conclusive only, n=${esc(String(s.conclusive))})</span></div>
+        <div class="card"><b>${esc(String(o.raw_responses))}</b><span>raw API responses preserved</span></div>
       </div>
-      <p class="muted">Outcomes: ${s.survived} SURVIVED · ${s.deadEnd} DEAD_END · ${s.inconclusive} INCONCLUSIVE. Wilson 95% CI: ${s.wilson95 ? pct(s.wilson95.lower) + '–' + pct(s.wilson95.upper) : 'n/a'}.${s.conclusive < 10 ? ' Sample size is small — do not treat this rate as reliable.' : ''}</p>
-      <p class="muted">${['day','hour'].map(tf => { const p = o.population[tf]; const w = p.windows[p.windows.length-1]; return tf + ': ' + p.signalCount + ' signals in ' + p.episodeCount + ' episodes · longest-window survival raw ' + pct(w.raw.survivalRate) + ' · episodes ' + pct(w.episodes.survivalRate) + ' · null baseline ' + pct(w.nullBaseline.survivalRate); }).join('<br>')}</p>
+      <p class="muted">Outcomes: ${esc(String(s.survived))} SURVIVED · ${esc(String(s.deadEnd))} DEAD_END · ${esc(String(s.inconclusive))} INCONCLUSIVE. Wilson 95% CI: ${esc(String(s.wilson95 ? pct(s.wilson95.lower) + '–' + pct(s.wilson95.upper) : 'n/a'))}.${s.conclusive < 10 ? ' Sample size is small — do not treat this rate as reliable.' : ''}</p>
+      <p class="muted">${['day','hour'].map(tf => { const p = o.population[tf]; const w = p.windows[p.windows.length-1]; return esc(tf) + ': ' + esc(String(p.signalCount)) + ' signals in ' + esc(String(p.episodeCount)) + ' episodes · longest-window survival raw ' + esc(pct(w.raw.survivalRate)) + ' · episodes ' + esc(pct(w.episodes.survivalRate)) + ' · null baseline ' + esc(pct(w.nullBaseline.survivalRate)); }).join('<br>')}</p>
       <p class="warn">${esc(o.selectionBias)}</p>
       <p class="warn">How to read this: SURVIVED means mean volume over the window stayed at or above both the absolute floor and the relative share of event volume in the current config (see honesty readout for the exact rules). The rate is correct under the stated rule, not a prediction. Hourly signals cluster in volatile episodes, so they are not independent observations.</p>
       <h2>Recent investigations</h2>
       ${o.recentSignals.length === 0 ? '<p class="muted">No signals yet — run <code>atlas scan</code> then <code>atlas excavate &lt;pool&gt;</code>.</p>' : `
       <table><thead><tr><th>Signal</th><th>Date</th><th>Pool</th><th>Volume vs baseline</th></tr></thead><tbody>
-      ${o.recentSignals.map((x) => `<tr><td><a href="#/signal/${x.id}">#${x.id}</a></td><td>${esc(x.date)}</td><td>${esc(x.symbols || '')}<br><span class="muted">${esc((x.poolAddress || '').slice(0, 12))}…</span></td><td>${money(x.observedValue)} vs ${money(x.baselineValue)}</td></tr>`).join('')}
+      ${o.recentSignals.map((x) => `<tr><td><a href="#/signal/${esc(String(x.id))}">#${esc(String(x.id))}</a></td><td>${esc(x.date)}</td><td>${esc(x.symbols || '')}<br><span class="muted">${esc((x.poolAddress || '').slice(0, 12))}…</span></td><td>${esc(money(x.observedValue))} vs ${esc(money(x.baselineValue))}</td></tr>`).join('')}
       </tbody></table>`}`;
   }
 
@@ -73,28 +73,28 @@
     const ev = (d.signal.evidence && d.signal.evidence.feature) || {};
     app.innerHTML = `
       <a class="back" href="#/">&larr; Overview</a>
-      <h2>Signal #${d.signal.id} — ${esc(d.signal.signal_type)}</h2>
+      <h2>Signal #${esc(String(d.signal.id))} — ${esc(d.signal.signal_type)}</h2>
       <p class="muted">${esc(d.pool?.base_token_symbol)} / ${esc(d.pool?.quote_token_symbol)} · ${esc(d.pool?.pool_address)} · event ${esc(d.signal.detected_at ? new Date(d.signal.detected_at * 1000).toISOString().slice(0, 10) : '')} · engine ${esc(d.signal.engine_version)}</p>
       <h2>Metrics</h2>
       <table><tbody>
-        <tr><th>Event volume</th><td>${money(ev.volume)}</td></tr>
-        <tr><th>Baseline</th><td>${money(ev.volumeBaseline)} (${esc(ev.baselineCount)} candles)</td></tr>
-        <tr><th>Volume acceleration</th><td>${ev.volumeAccel === null ? 'n/a' : ev.volumeAccel.toFixed(2) + 'x'}</td></tr>
-        <tr><th>Price change</th><td>${ev.priceChangePct === null ? 'n/a' : ev.priceChangePct.toFixed(2) + '%'}</td></tr>
-        <tr><th>Volatility</th><td>${ev.volatilityPct === null ? 'n/a' : ev.volatilityPct.toFixed(2) + '%'}</td></tr>
-        <tr><th>VLR</th><td>${ev.vlr === null ? 'null — no liquidity snapshot existed at or before the event' : ev.vlr.toFixed(4)}</td></tr>
-        <tr><th>Data completeness</th><td>${pct(ev.completeness, 0)}</td></tr>
+        <tr><th>Event volume</th><td>${esc(money(ev.volume))}</td></tr>
+        <tr><th>Baseline</th><td>${esc(money(ev.volumeBaseline))} (${esc(String(ev.baselineCount))} candles)</td></tr>
+        <tr><th>Volume acceleration</th><td>${esc(String(ev.volumeAccel === null || ev.volumeAccel === undefined ? 'n/a' : Number(ev.volumeAccel).toFixed(2) + 'x'))}</td></tr>
+        <tr><th>Price change</th><td>${esc(String(ev.priceChangePct === null || ev.priceChangePct === undefined ? 'n/a' : Number(ev.priceChangePct).toFixed(2) + '%'))}</td></tr>
+        <tr><th>Volatility</th><td>${esc(String(ev.volatilityPct === null || ev.volatilityPct === undefined ? 'n/a' : Number(ev.volatilityPct).toFixed(2) + '%'))}</td></tr>
+        <tr><th>VLR</th><td>${esc(String(ev.vlr === null || ev.vlr === undefined ? 'null — no liquidity snapshot existed at or before the event' : Number(ev.vlr).toFixed(4)))}</td></tr>
+        <tr><th>Data completeness</th><td>${esc(pct(ev.completeness, 0))}</td></tr>
       </tbody></table>
       <p class="muted">${esc(d.signal.evidence.interpretation || '')}</p>
       <h2>Evidence timeline</h2>
-      <p>Replay reproduced from point-in-time data: <b>${d.replay.reproduced ? 'YES' : 'NO'}</b> (cutoff ${esc(d.replay.cutoffIso)}). Re-run in the CLI: <code>atlas replay ${d.signal.id}</code>.</p>
+      <p>Replay reproduced from point-in-time data: <b>${d.replay.reproduced ? 'YES' : 'NO'}</b> (cutoff ${esc(d.replay.cutoffIso)}). Re-run in the CLI: <code>atlas replay ${esc(String(d.signal.id))}</code>.</p>
       ${d.replay.notes.map((n) => `<p class="muted">• ${esc(n)}</p>`).join('')}
       <h2>Historical matches</h2>
       ${d.matches.length === 0 ? '<p class="muted">No comparable historical events.</p>' : `<table><thead><tr><th>Date</th><th>Pool</th><th>Similarity</th><th>7d / 14d</th></tr></thead><tbody>
-      ${d.matches.map((m) => `<tr><td>${esc(m.eventDate)}</td><td>${esc(m.poolAddress.slice(0, 12))}…</td><td>${m.similarity.toFixed(3)}</td><td>${esc(m.outcome7d || '—')} / ${esc(m.outcome14d || '—')}</td></tr><tr><td colspan="4" class="muted">${esc(m.explanation)}</td></tr>`).join('')}
+      ${d.matches.map((m) => `<tr><td>${esc(m.eventDate)}</td><td>${esc(m.poolAddress.slice(0, 12))}…</td><td>${esc(String(Number(m.similarity).toFixed(3)))}</td><td>${esc(m.outcome7d || '—')} / ${esc(m.outcome14d || '—')}</td></tr><tr><td colspan="4" class="muted">${esc(m.explanation)}</td></tr>`).join('')}
       </tbody></table>`}
       <h2>Outcome statistics</h2>
-      ${d.outcomes.length === 0 ? '<p class="muted">Not evaluated yet — run <code>atlas evaluate</code> once the windows have elapsed.</p>' : `<ul>${d.outcomes.map((o) => `<li>${o.evaluation_window_days}-day window: <b>${esc(o.outcome_label)}</b></li>`).join('')}</ul>`}
+      ${d.outcomes.length === 0 ? '<p class="muted">Not evaluated yet — run <code>atlas evaluate</code> once the windows have elapsed.</p>' : `<ul>${d.outcomes.map((o) => `<li>${esc(String(o.evaluation_window_days))}-day window: <b>${esc(o.outcome_label)}</b></li>`).join('')}</ul>`}
       <h2>Field Report</h2>
       <p class="muted">Source: ${esc(rep.model)} · prompt ${esc(rep.promptVersion)}${rep.stored ? ' · stored in the reports table' : ' · generated on demand (deterministic)'}.</p>
       <pre>${esc(rep.markdown)}</pre>`;

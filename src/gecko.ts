@@ -1,5 +1,5 @@
-import { writeFileSync, mkdirSync, readdirSync, statSync, rmSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { resolve, join, basename } from "node:path";
 import type { AtlasConfig } from "./config.js";
 import type { DatabaseSync } from "node:sqlite";
 import { storeRaw, utcNow } from "./db.js";
@@ -8,8 +8,46 @@ import { storeRaw, utcNow } from "./db.js";
  * flood the disk. Documented in docs/API.md and docs/METHODOLOGY.md. */
 export const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB per response
 export const MAX_OHLCV_ROWS = 1000; // GeckoTerminal daily-OHLCV max per response
-export const MAX_RAW_FILES = 200; // newest data/raw/*.json files kept
+export const MAX_RAW_FILES = 200; // newest manifest-recorded data/raw files kept
 export const MAX_RAW_RESPONSES = 1000; // newest raw_responses rows kept
+/** Manifest of raw files THIS process family created (audit M-11). Pruning
+ * may only ever delete files listed here — a filename pattern is not proof
+ * of ownership: shipped history and foreign files that happen to match the
+ * pattern must survive. The manifest lives in rawDir next to the files. */
+export const RAW_MANIFEST_NAME = ".atlas-raw-manifest.json";
+const RAW_FILE_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(trending_pools|new_pools|ohlcv_day|ohlcv_hour|pool)_[a-z0-9]{6}\.json$/;
+
+/** Read the raw-file manifest; a missing/corrupt manifest means "we own
+ * nothing" (fail closed: delete nothing), never "delete by pattern". */
+export function readRawManifest(dir: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(dir, RAW_MANIFEST_NAME), "utf-8"));
+    if (!Array.isArray(parsed)) return [];
+    // Entries must be plain basenames matching our own naming scheme, so a
+    // tampered manifest cannot point pruning at arbitrary paths.
+    return parsed.filter((f): f is string => typeof f === "string" && basename(f) === f && RAW_FILE_PATTERN.test(f));
+  } catch { return []; }
+}
+
+/**
+ * Record `createdName` (just written by this process) in the manifest and
+ * prune manifest entries beyond `cap`, oldest first. Files not in the
+ * manifest — shipped history, foreign pattern-matching files, anything —
+ * are never touched. Returns the surviving manifest entries.
+ */
+export function recordAndPruneRawFile(dir: string, createdName: string, cap: number = MAX_RAW_FILES): string[] {
+  const entries = readRawManifest(dir).filter((f) => f !== createdName);
+  entries.push(createdName);
+  while (entries.length > cap) {
+    const oldest = entries.shift() as string;
+    try { rmSync(join(dir, oldest)); } catch { /* already gone: still drop the entry */ }
+  }
+  // Drop entries whose files vanished externally so the manifest stays a
+  // truthful ownership record and the cap counts real files.
+  const surviving = entries.filter((f) => existsSync(join(dir, f)));
+  writeFileSync(join(dir, RAW_MANIFEST_NAME), JSON.stringify(surviving));
+  return surviving;
+}
 
 export class GeckoError extends Error {
   constructor(message: string, public readonly status?: number) { super(message); this.name = "GeckoError"; }
@@ -55,11 +93,38 @@ function toNonNeg(x: unknown, cap = 1e15): number | null {
 }
 /** Provider-controlled strings (token symbols/names) are untrusted input:
  * strip control/markup characters and cap length at ingest so they can
- * never carry prompt-injection payloads or break downstream caps. */
+ * never carry prompt-injection payloads or break downstream caps.
+ * Zero-width and bidi-override characters are stripped too: they are a
+ * classic way to smuggle instruction text past naive filters and to make
+ * stored strings render differently from how they read. */
 export function sanitizeProviderString(x: unknown, maxLen = 32): string | null {
   if (typeof x !== "string") return null;
-  const clean = x.replace(/[\u0000-\u001f\u007f<>`\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
+  const clean = x
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff<>`\\]/g, " ")
+    .replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
   return clean.length ? clean : null;
+}
+
+/** Address-shaped provider strings (pool/token addresses, relationship
+ * ids): sanitize + cap, and require an address charset. Anything else is
+ * not an address we can safely store, put in a URL path, or show an LLM. */
+export function sanitizeProviderAddress(x: unknown, maxLen = 128): string | null {
+  // Strict, not cleaning: "<evil>" must be rejected, not laundered into
+  // the valid-looking address "evil" by stripping the markup.
+  if (typeof x !== "string") return null;
+  const clean = x.trim();
+  if (clean.length === 0 || clean.length > maxLen) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(clean)) return null;
+  return clean;
+}
+
+/** Provider timestamps (pool_created_at): only a bounded, parseable
+ * ISO-8601 string survives; anything else becomes null (unknown) instead
+ * of an unbounded unsanitized string in the DB (audit M-9). */
+export function sanitizeProviderTimestamp(x: unknown): string | null {
+  if (typeof x !== "string" || x.length > 64) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:?\d{2})$/.test(x)) return null;
+  return Number.isFinite(Date.parse(x)) ? x : null;
 }
 
 /** Validate + normalize one pool object from a GeckoTerminal list/detail response. Throws on bad shape. */
@@ -68,15 +133,18 @@ export function normalizePool(item: unknown): PoolInfo {
   const rec = item as Record<string, unknown>;
   const attrs = rec.attributes as Record<string, unknown> | undefined;
   if (!attrs || typeof attrs !== "object") throw new GeckoError("pool item missing attributes");
-  const address = attrs.address;
-  if (typeof address !== "string" || address.length === 0 || address.length > 128 || /[\s/?#]/.test(address)) throw new GeckoError("pool item missing/invalid address");
+  const address = sanitizeProviderAddress(attrs.address);
+  if (address === null) throw new GeckoError("pool item missing/invalid address");
   const rel = (rec.relationships ?? {}) as Record<string, unknown>;
   const baseRel = (rel.base_token as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
   const quoteRel = (rel.quote_token as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
   const tokenId = (r?: Record<string, unknown>): string | null => {
-    if (!r || typeof r.id !== "string") return null;
+    if (!r || typeof r.id !== "string" || r.id.length > 256) return null;
     const parts = r.id.split("_");
-    return parts.length > 1 ? parts.slice(1).join("_") : r.id;
+    // Relationship ids are "<network>_<address>"; the address part is a
+    // provider string like any other — sanitize + cap + charset-check it
+    // instead of storing it verbatim (audit M-9).
+    return sanitizeProviderAddress(parts.length > 1 ? parts.slice(1).join("_") : r.id);
   };
   const vol = attrs.volume_usd as Record<string, unknown> | undefined;
   return {
@@ -87,7 +155,7 @@ export function normalizePool(item: unknown): PoolInfo {
     baseTokenSymbol: null,
     quoteTokenSymbol: null,
     dex: null,
-    poolCreatedAt: typeof attrs.pool_created_at === "string" ? attrs.pool_created_at : null,
+    poolCreatedAt: sanitizeProviderTimestamp(attrs.pool_created_at),
     reserveUsd: toNonNeg(attrs.reserve_in_usd),
     volume24hUsd: vol ? toNonNeg(vol.h24) : null,
     priceUsd: toNonNeg(attrs.base_token_price_usd, 1e12),
@@ -129,9 +197,15 @@ export function splitPoolName(name: string): { base: string | null; quote: strin
  */
 export const MIN_CANDLE_TIMESTAMP = 1420070400; // 2015-01-01 UTC
 export const MAX_CANDLE_TIMESTAMP = 4102444800; // 2100-01-01 UTC
+/** A candle starting more than this far in the future is not market data —
+ * it is a broken/hostile upstream row (audit L-5: future candles were
+ * accepted up to 2100). Small skew allowance for provider clock drift and
+ * for the in-progress period candle, whose start is <= now anyway. */
+export const FUTURE_CANDLE_SKEW_SECONDS = 300; // 5 minutes
 
-/** Validate + normalize an OHLCV list: [ts, open, high, low, close, volume]. Skips malformed rows, never invents values. */
-export function normalizeOhlcv(data: unknown, periodSeconds?: number): OhlcvCandle[] {
+/** Validate + normalize an OHLCV list: [ts, open, high, low, close, volume]. Skips malformed rows, never invents values.
+ * `nowSeconds` is injectable for tests; production callers use wall clock. */
+export function normalizeOhlcv(data: unknown, periodSeconds?: number, nowSeconds: number = Math.floor(Date.now() / 1000)): OhlcvCandle[] {
   // Real shape (verified live): { data: { type: "ohlcv_request_response",
   // attributes: { ohlcv_list: [...] } } }. Accept a bare attributes object too.
   const root = data as Record<string, unknown> | undefined;
@@ -150,6 +224,7 @@ export function normalizeOhlcv(data: unknown, periodSeconds?: number): OhlcvCand
     // Volume may be exactly 0 — a period with no trades is legitimate data,
     // not corruption — but never negative.
     if (!Number.isInteger(ts) || ts < MIN_CANDLE_TIMESTAMP || ts > MAX_CANDLE_TIMESTAMP) continue;
+    if (ts > nowSeconds + FUTURE_CANDLE_SKEW_SECONDS) continue; // future candle: skip, never store
     if (periodSeconds !== undefined && ts % periodSeconds !== 0) continue; // off-grid period: not a period candle
     if (o <= 0 || h <= 0 || l <= 0 || c <= 0 || v < 0) continue;
     if (o > 1e12 || h > 1e12 || l > 1e12 || c > 1e12 || v > 1e15) continue; // absurd magnitudes
@@ -233,7 +308,11 @@ export class GeckoTerminalClient {
         if (res.status === 429 || res.status >= 500) {
           if (attempt > this.config.maxRetries) throw new GeckoError(`GeckoTerminal ${res.status} after ${attempt} attempts: ${path}`, res.status);
           const ra = Number(res.headers.get("retry-after"));
-          const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 120000) : delayMs;
+          // Retry-After is a floor, never shortened; jitter is added on top
+          // (and to plain backoff) so retries do not synchronise (L-5).
+          const wait = Number.isFinite(ra) && ra > 0
+            ? Math.min(ra * 1000, 120000) + Math.random() * 250
+            : delayMs * (0.5 + Math.random());
           await new Promise((r) => setTimeout(r, wait));
           delayMs *= 2;
           continue;
@@ -247,7 +326,7 @@ export class GeckoTerminalClient {
       } catch (err) {
         if (err instanceof GeckoError) throw err;
         if (attempt > this.config.maxRetries) throw new GeckoError(`GeckoTerminal request failed after ${attempt} attempts: ${path} (${(err as Error).message})`);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await new Promise((r) => setTimeout(r, delayMs * (0.5 + Math.random()))); // jittered backoff (L-5)
         delayMs *= 2;
       }
     }
@@ -264,15 +343,11 @@ export class GeckoTerminalClient {
       const dir = resolve(process.cwd(), this.config.rawDir);
       mkdirSync(dir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const name = `${stamp}_${kind}_${Math.random().toString(36).slice(2, 8)}.json`;
+      const name = `${stamp}_${kind}_${(Math.random().toString(36).slice(2) + "000000").slice(0, 6)}.json`;
       writeFileSync(join(dir, name), body);
-      // Prune data/raw to the newest MAX_RAW_FILES files (F1).
-      const ownPattern = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(trending_pools|new_pools|ohlcv_day|ohlcv_hour|pool)_[a-z0-9]{6}\.json$/;
-      const files = readdirSync(dir)
-        .filter((f) => ownPattern.test(f)) // only ever delete files WE wrote
-        .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
-        .sort((a, b) => b.t - a.t);
-      for (const extra of files.slice(MAX_RAW_FILES)) rmSync(join(dir, extra.f));
+      // Prune ONLY manifest-recorded files beyond the cap (M-11): pattern
+      // matching alone deleted shipped/foreign history files.
+      recordAndPruneRawFile(dir, name);
     } catch { /* audit persistence must never break ingestion */ }
   }
 
@@ -301,7 +376,7 @@ export class GeckoTerminalClient {
           if (rec.id.endsWith(`_${pool.baseTokenAddress ?? ""}`) || (pool.baseTokenAddress && rec.id === `${this.config.network}_${pool.baseTokenAddress}`)) pool.baseTokenSymbol = sym;
           if (rec.id.endsWith(`_${pool.quoteTokenAddress ?? ""}`) || (pool.quoteTokenAddress && rec.id === `${this.config.network}_${pool.quoteTokenAddress}`)) pool.quoteTokenSymbol = sym;
         }
-        if (rec.type === "dex" && typeof rec.id === "string") pool.dex = sanitizeProviderString(rec.id, 64);
+        if (rec.type === "dex" && typeof rec.id === "string") pool.dex = sanitizeProviderAddress(rec.id, 64) ?? sanitizeProviderString(rec.id, 64);
       }
     }
     if (!pool.baseTokenSymbol || !pool.quoteTokenSymbol) {

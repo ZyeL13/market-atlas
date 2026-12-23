@@ -14,15 +14,24 @@
  *   discovered but never ingested, and the live DB holds only ingested pools.
  *   Files are processed in filename order (ISO-timestamp prefix), which
  *   reproduces the live DB's pool insertion order.
- * - Snapshots: one per successful pool-detail file, timestamped from the
- *   filename's ISO prefix (clone-independent; file mtimes are not preserved
- *   by git). Error bodies (429s, `{status: ...}`) are skipped and counted.
+ * - Snapshots: one per successful pool-detail file, timestamped AND
+ *   ingested_at-stamped from the filename's ISO prefix (the fetch time;
+ *   clone-independent, file mtimes are not preserved by git). A pool file
+ *   whose filename carries no parseable fetch timestamp contributes its
+ *   pool but NO snapshot: an observation of unknown time must not be
+ *   stamped "now" and laundered into point-in-time evidence. Error bodies
+ *   (429s, `{status: ...}`) are skipped and counted.
  * - Candles: from OHLCV files, mapped to pools via meta.base.address
  *   (base-token mint, unique across the 8 pools). The timeframe is inferred
  *   from candle spacing (3600s = hour, 86400s = day; raw filenames before
- *   v1.3.0 did not record it). Duplicates across re-fetched files are
- *   ignored by the UNIQUE (pool_id, timeframe, timestamp) constraint,
- *   exactly as live ingestion does.
+ *   v1.3.0 did not record it). ingested_at is the raw file's fetch
+ *   timestamp from its filename — NEVER the rebuild clock — so a candle
+ *   only ever fetched mid-period stays partial-observed and can never
+ *   fire a signal or enter an outcome window as final. If the filename
+ *   timestamp is unparseable, each candle is stamped at its own period
+ *   start (before period end: partial-observed, never final). Revisions
+ *   follow the live upsert rule: a partial-observed revision never
+ *   overwrites a final-observed row.
  * - Signals: detection runs daily first, then hourly, per pool in
  *   candle-count-desc / address-asc order, which reproduces the live DB's
  *   daily signal ids 1-5 followed by the hourly signals.
@@ -32,7 +41,7 @@
  * unless --force is passed (rebuilding in place over a populated DB would
  * silently mix rebuilt rows with live ones).
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
@@ -45,18 +54,28 @@ function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
     console.error(`Refusing to run: target resolves to the live database (${live}).`);
     process.exit(1);
   }
-  if (existsSync(target) && !force) {
-    // Inspect WITHOUT migrating/writing: read-only open, count rows if tables exist.
+  if (existsSync(target)) {
+    // Inspect WITHOUT migrating/writing: read-only open, count rows in
+    // ALL user tables (snapshots/raw_responses/excavation_log included;
+    // schema_version and sqlite_* internals excluded). A junk target
+    // (not a SQLite database) is a clean refusal, never a stack trace —
+    // even with --force, which only waives the populated check.
     let rows = 0;
     try {
       const ro = new DatabaseSync(target, { readOnly: true });
-      for (const t of ["pools", "candles", "signals", "outcomes", "reports"]) {
-        const has = ro.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
-        if (has) rows += ro.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
-      }
-      ro.close();
-    } catch { /* unreadable/empty file: openDb will surface real errors */ }
-    if (rows > 0) {
+      try {
+        const tables = ro.prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name != 'schema_version' AND name NOT LIKE 'sqlite_%'",
+        ).all();
+        for (const { name } of tables) {
+          rows += ro.prepare(`SELECT COUNT(*) AS n FROM "${String(name).replaceAll('"', '""')}"`).get().n;
+        }
+      } finally { ro.close(); }
+    } catch {
+      console.error(`Refusing to run: target ${target} exists but is not a readable SQLite database. Delete it first or choose another ATLAS_DB.`);
+      process.exit(1);
+    }
+    if (rows > 0 && !force) {
       console.error(`Refusing to run: target ${target} already holds ${rows} rows. Delete it first${allowLive ? " or pass --force" : ""}.`);
       process.exit(1);
     }
@@ -67,7 +86,7 @@ function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
 import { openDb, upsertPool, insertCandles, insertSnapshot, insertSignal, getCandles, dbStats, utcNow, recordExcavation, retractStaleSignals } from "../dist/src/db.js";
 import { loadConfig } from "../dist/src/config.js";
 import { normalizePool, normalizeOhlcv } from "../dist/src/gecko.js";
-import { detectSignals } from "../dist/src/engine.js";
+import { detectSignals, isFinalObserved } from "../dist/src/engine.js";
 import { evaluatePendingOutcomes } from "../dist/src/evaluate.js";
 
 const DAY = 86400;
@@ -86,12 +105,15 @@ guardTarget(atlasDb, { allowLive: true, force });
 const config = loadConfig();
 const db = openDb(config);
 
-/** Timestamp encoded in a raw-file name prefix, e.g. 2026-12-10T11-52-15-840Z_... */
+/** Fetch timestamp encoded in a raw-file name prefix, e.g.
+ * 2026-12-10T11-52-15-840Z_... Null when absent/invalid (provenance
+ * unknown — callers must stamp conservatively, never with the clock). */
 function fileTimestamp(name) {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
   if (!m) return null;
   const [, y, mo, d, h, mi, s, ms] = m;
-  return Math.floor(new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z`).getTime() / 1000);
+  const t = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z`).getTime();
+  return Number.isFinite(t) ? Math.floor(t / 1000) : null;
 }
 
 const rawDir = resolve(process.cwd(), config.rawDir);
@@ -136,10 +158,13 @@ for (const name of files) {
   });
   poolsByAddress.set(info.poolAddress, pool);
   if (info.baseTokenAddress) byMint.set(info.baseTokenAddress, pool);
-  // One snapshot per successful pool-detail fetch, as live ingestion records.
-  const ts = fileTimestamp(name) ?? Math.floor(statSync(join(rawDir, name)).mtimeMs / 1000);
-  if (info.reserveUsd !== null || info.volume24hUsd !== null || info.priceUsd !== null) {
-    insertSnapshot(db, { pool_id: pool.id, timestamp: ts, liquidity_usd: info.reserveUsd, volume_24h: info.volume24hUsd, price_usd: info.priceUsd, source: "geckoterminal/pool", ingested_at: utcNow() });
+  // One snapshot per successful pool-detail fetch, as live ingestion
+  // records — stamped with the file's fetch time for BOTH the observation
+  // timestamp and ingested_at. No parseable fetch time = no snapshot
+  // (unknown provenance is never stamped with the rebuild clock).
+  const ts = fileTimestamp(name);
+  if (ts !== null && (info.reserveUsd !== null || info.volume24hUsd !== null || info.priceUsd !== null)) {
+    insertSnapshot(db, { pool_id: pool.id, timestamp: ts, liquidity_usd: info.reserveUsd, volume_24h: info.volume24hUsd, price_usd: info.priceUsd, source: "geckoterminal/pool", ingested_at: new Date(ts * 1000).toISOString() });
   }
   poolFiles++;
 }
@@ -171,28 +196,39 @@ for (const name of files) {
   const timeframe = medianDelta === 3600 ? "hour" : medianDelta === 86400 ? "day" : null;
   if (!timeframe) { skipped++; continue; }
   const period = timeframe === "hour" ? 3600 : 86400;
+  // Provenance: ingested_at = the raw file's fetch timestamp, never the
+  // rebuild clock. Unparseable filename: stamp each candle at its period
+  // start so it is partial-observed and can never be treated as final.
+  const fetchTs = fileTimestamp(name);
   candlesNew += insertCandles(db, rows.filter((c) => c.timestamp % period === 0).map((c) => ({
     pool_id: pool.id, timeframe, timestamp: c.timestamp, open: c.open, high: c.high,
-    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: utcNow(),
+    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`,
+    ingested_at: new Date((fetchTs ?? c.timestamp) * 1000).toISOString(),
   })));
   ohlcvFiles++;
 }
 
 // Detection: daily first (reproduces live daily signal ids 1-5), then hourly,
-// each in candle-count-desc / address-asc order.
+// each in final-candle-count-desc / address-asc order. Excavation coverage
+// records the FINAL-observed count, matching live excavate, so stats
+// freshness compares like with like.
 let signalsNew = 0;
+const rebuildNowTs = Math.floor(Date.now() / 1000);
 for (const timeframe of ["day", "hour"]) {
   const minCandles = config.timeframes[timeframe].minCandles;
   const poolsWithCandles = [...poolsByAddress.values()]
-    .map((pool) => ({ pool, n: getCandles(db, pool.id, timeframe).length }))
+    .map((pool) => {
+      const candles = getCandles(db, pool.id, timeframe);
+      const finalCount = candles.filter((c) => isFinalObserved(c, timeframe, rebuildNowTs)).length;
+      return { pool, candles, n: finalCount };
+    })
     .filter((p) => p.n >= minCandles)
     .sort((a, b) => b.n - a.n || (a.pool.pool_address < b.pool.pool_address ? -1 : 1));
-  for (const { pool } of poolsWithCandles) {
-    const candles = getCandles(db, pool.id, timeframe);
+  for (const { pool, candles, n: finalCount } of poolsWithCandles) {
     const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id);
-    const detected = detectSignals(pool.pool_address, candles, snaps, config, timeframe);
+    const detected = detectSignals(pool.pool_address, candles, snaps, config, timeframe, rebuildNowTs);
     retractStaleSignals(db, pool.id, timeframe, new Set(detected.map((d) => d.detectedAt)));
-    recordExcavation(db, pool.id, timeframe, candles.length, detected.length);
+    recordExcavation(db, pool.id, timeframe, finalCount, detected.length);
     for (const d of detected) {
       insertSignal(db, {
         pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe, detected_at: d.detectedAt,

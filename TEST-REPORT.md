@@ -1,13 +1,12 @@
-# Test Report — Market Atlas comprehensive fix (v1.5.0)
+# Test Report — Market Atlas residual fix (v1.6.0)
 
-Date: 2026-12-23. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js`.
+Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js`.
 
-## Result: 107 tests, 107 pass, 0 fail
+## Result: 130 tests, 130 pass, 0 fail, 0 skipped
 
-96 pre-existing tests stay green (assertions updated only for version stamps, schema v3, validator wording, and one rebuild test rewritten synthetic-exact because it depended on the local rotated `data/raw` — the shipped-raw rebuild figures in DEMO.md/API.md are the v1.4.0 audit's measurement, not re-measured under v1.5.0) plus 11 new tests in `tests/upgrade-v15.test.ts`: partial→final convergence + in-progress never fires; partial-frozen never evidence; gapped-history baseline; retraction + corrupt-row isolation + evidence-change invalidation; null-liquidity/off-grid/null-pool/same-rules lift; replay drift; LLM validator matrix (auditor siblings + own variants flag, controls pass); config/CLI/provider matrices; symbol sanitize + oversized fallback; web headers/generic 404/future-schema/read-only-no-create; load-fixture symlink refusal.
+107 pre-existing tests stay green (assertions updated only for version stamps, schema v4 pin, and 3 legacy gecko tests moved to the new invariants: manifest-only prune, future-candle rejection) plus 23 new tests: `tests/upgrade-v16-core.test.ts` (10: rebuild provenance mid-period-only + guard all-tables/junk, upsert partial/final/batch determinism, fetch-start ingest stamps, matches/replay partial candidate + stored baseline + stale flag, outcome fingerprint window-revision/threshold-change/null recompute, v3→v4 migration, insufficient-history retract, stale-signal raw+null exclusion + coverage freshness, legacy/corrupt-thresholds), `tests/upgrade-v16-llm.test.ts` (12: validator allowlist auditor siblings + controls, quantitative traceability, injection delimiter escape, section padding, manifest prune, config proto/private-IP/scanPerPage, future candles, web rate limit), and `tests/no-skip.test.ts` (1: skipped/todo tests fail the suite).
 
-Self-audit probes (2026-12-23): Gecko slow-body aborted at timeout, LLM slow-body aborted, URL-injection pool address encoded, unknown CLI command creates no DB. Live repair verified on the real DB (see CHANGELOG 1.5.0). Unverified: fresh-clone demo from the shipped tree under v1.5.0; CLI `--llm` end-to-end with a real key; web dashboard visual check (API tests only).
-
+Self-audit probes (2026-12-24, coordinator, novel variants not in the suite): 17 recommendation/prediction/accumulation phrasings (own-some, exposure attractive, consider entry, upside/downside, whales positioning, Indonesian/French imperatives, quintupled, most/nine-of-ten pools, hidden gem, momentum, risk-reward, leg-up) all flagged; emoji-only claim initially passed and was fixed (pictograph check) before ship; 4 honest controls pass. Live: backup first, re-excavate retracted 0, evaluate stamped all fingerprints, outcomes 3,761 → 3,767. Shipped-raw rebuild re-measured under v1.6.0 in a clean clone of `4a313c4` with v1.6.0 code: 29 pools / 13,971 candles / 106 snapshots / 526 signals / 1,051 outcomes, signal #1 reproduced, compare 10 matches top 0.680, 51 partial-observed candles non-final. Unverified: CLI `--llm` end-to-end with a real key (validator is allowlist-strict; legitimate narration may fall back more often — safe failure, by design); web dashboard visual check (API tests only); live GeckoTerminal boundary-crossing fetch (stub-server verified only).
 ---
 
 # Test Report — Market Atlas hourly support (v1.3.0)

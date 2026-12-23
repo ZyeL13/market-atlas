@@ -29,10 +29,40 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
 };
-function json(res: ServerResponse, status: number, obj: unknown): void {
+function json(res: ServerResponse, status: number, obj: unknown, extraHeaders: Record<string, string> = {}): void {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
+  res.writeHead(status, { ...SECURITY_HEADERS, ...extraHeaders, "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
   res.end(body);
+}
+
+/** Per-IP fixed-window rate limit (audit L-1). The dashboard needs ~3
+ * requests per page view, so 30/minute/IP is generous for a human and
+ * still stops hammering/scraping loops. Loopback default mitigates, but
+ * --allow-remote exists, so the limit applies regardless of bind host. */
+export const WEB_RATE_LIMIT_MAX = 30;
+export const WEB_RATE_LIMIT_WINDOW_MS = 60_000;
+
+export class RateLimiter {
+  private readonly hits = new Map<string, { count: number; windowStart: number }>();
+  constructor(
+    private readonly max: number = WEB_RATE_LIMIT_MAX,
+    private readonly windowMs: number = WEB_RATE_LIMIT_WINDOW_MS,
+  ) {}
+  /** Returns retry-after seconds when limited, else null (request allowed). */
+  check(ip: string, now: number = Date.now()): number | null {
+    // Opportunistic cleanup so a long-lived server does not grow unbounded.
+    if (this.hits.size > 10_000) {
+      for (const [k, v] of this.hits) if (now - v.windowStart >= this.windowMs) this.hits.delete(k);
+    }
+    const entry = this.hits.get(ip);
+    if (!entry || now - entry.windowStart >= this.windowMs) {
+      this.hits.set(ip, { count: 1, windowStart: now });
+      return null;
+    }
+    entry.count += 1;
+    if (entry.count > this.max) return Math.max(1, Math.ceil((entry.windowStart + this.windowMs - now) / 1000));
+    return null;
+  }
 }
 
 function overview(db: DatabaseSync, config: AtlasConfig) {
@@ -73,8 +103,14 @@ function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
 
 export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server {
   const indexHtml = readFileSync(resolve(WEB_DIR, "index.html"), "utf-8");
+  const limiter = new RateLimiter();
   return createServer((req: IncomingMessage, res: ServerResponse) => {
     try {
+      const retryAfter = limiter.check(req.socket.remoteAddress ?? "unknown");
+      if (retryAfter !== null) {
+        json(res, 429, { error: "rate limit exceeded" }, { "Retry-After": String(retryAfter) });
+        return;
+      }
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.method !== "GET") { json(res, 405, { error: "method not allowed — this API is read-only" }); return; }
       if (url.pathname === "/" || url.pathname === "/index.html") {

@@ -2,7 +2,7 @@
 
 Reproducible via `npm run demo` (or `bash scripts/demo.sh`). Uses stored real data; nothing in the demo is fabricated. If a step shows a limitation, that limitation is part of the demo.
 
-**Fresh clone:** the live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. The demo rebuilds it first from the shipped `data/raw/*.json` files (`scripts/rebuild-db-from-raw.mjs`, no live API calls) when the DB is missing/empty. The rebuild is deterministic. From the shipped `data/raw` (251 files, oldest 2026-12-10), the v1.4.0 audit measured: 29 pools, 13,971 candles (1,255 daily + 12,716 hourly), 106 snapshots, 525 signals (24 daily + 501 hourly), 1,049 outcomes, signal #1 reproduced. (An earlier revision of this file quoted the v1.2.0-era 8/565/14/5/10 — stale since hourly support and further accumulation.) Rebuild counts move with the shipped raw set; the script prints exact counts on every run. A full `npm run demo` from a fresh copy of the tree (no `data/*.db`, `npm ci` first) exits 0.
+**Fresh clone:** the live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. The demo rebuilds it first from the shipped `data/raw/*.json` files (`scripts/rebuild-db-from-raw.mjs`, no live API calls) when the DB is missing/empty. The rebuild is deterministic. From the shipped `data/raw` (251 files, oldest 2026-12-10), re-measured under v1.6.0 (2026-12-24): 29 pools, 13,971 candles (1,255 daily + 12,716 hourly), 106 snapshots, 526 signals (24 daily + 502 hourly), 1,051 outcomes, signal #1 reproduced exactly; 51 partial-observed candles stay non-final under fetch-time provenance. (An earlier revision of this file quoted the v1.2.0-era 8/565/14/5/10 — stale since hourly support and further accumulation.) Rebuild counts move with the shipped raw set; the script prints exact counts on every run. A full `npm run demo` from a fresh copy of the tree (no `data/*.db`, `npm ci` first) exits 0.
 
 ## 0:00–0:30 — Concept
 
@@ -18,7 +18,7 @@ Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COM
 
 ## 1:40–2:20 — Compare + evaluate
 
-`atlas compare 1` shows 4 historical matches with similarity scores and a written explanation for each (e.g. 2026-10-17, similarity 0.546; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` shows all 10 outcome windows across the 5 live signals evaluated as SURVIVED under atlas-eval/1.1.0 — the relative survival rule (mean volume ≥ 10% of event-day volume, plus the $500 floor) did not flip any outcome; the closest margin is signal #1 at 14d (15.6% vs the 10% bar).
+`atlas compare 1` shows 10 historical matches with similarity scores and a written explanation for each (top: 2026-10-02, similarity 0.680; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` evaluates all 1,051 outcome windows in the rebuilt DB under atlas-eval/1.4.0 with input fingerprints; signal #1's own windows are SURVIVED under the relative survival rule (mean volume ≥ 10% of event-day volume, plus the $500 floor), closest margin 14d at 15.6% vs the 10% bar.
 
 ## 2:20–2:45 — Replay
 

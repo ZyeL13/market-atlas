@@ -34,6 +34,14 @@ export function isFinalObserved(c: CandleRow, timeframe: Timeframe, nowTs: numbe
   return Number.isFinite(ing) && ing >= c.timestamp + PERIOD_SECONDS[timeframe];
 }
 
+/** The only candle set any feature/detection/match computation may use:
+ * final-observed candles as of `nowTs`. Partial-observed candles are
+ * excluded everywhere (detection, compare/replay candidates, stats), so a
+ * partial spike can neither fire a signal nor supply a match feature. */
+export function finalObservedCandles(candles: CandleRow[], timeframe: Timeframe, nowTs: number): CandleRow[] {
+  return candles.filter((c) => isFinalObserved(c, timeframe, nowTs));
+}
+
 export interface DetectedSignal {
   timeframe: Timeframe;
   detectedAt: number;
@@ -62,7 +70,7 @@ export function detectSignals(
   const params = timeframeParams(config, timeframe);
   // Only FINAL periods are evidence: an in-progress candle's partial volume
   // must never fire (or suppress) a signal as if the period had completed.
-  const finalCandles = candles.filter((c) => isFinalObserved(c, timeframe, nowTs));
+  const finalCandles = finalObservedCandles(candles, timeframe, nowTs);
   const features = computeFeatures(finalCandles, snapshots, params.baselinePeriods, params.periodSeconds);
   const out: DetectedSignal[] = [];
   for (const f of features) {
@@ -119,8 +127,9 @@ export interface MatchCandidate {
   /** Outcome of this historical event, if already evaluated and known at the query time. */
   outcome7d: string | null;
   outcome14d: string | null;
-  /** All evaluation windows for the candidate's timeframe, in periods. */
-  outcomes?: { windowPeriods: number; label: string | null }[];
+  /** All evaluation windows for the candidate's timeframe, in periods.
+   * stale = stored outcome's input fingerprint no longer matches. */
+  outcomes?: { windowPeriods: number; label: string | null; stale?: boolean }[];
   timeframe?: Timeframe;
 }
 
@@ -132,7 +141,7 @@ export interface PatternMatch {
   featureDiffs: Record<string, number>;
   outcome7d: string | null;
   outcome14d: string | null;
-  outcomes: { windowPeriods: number; label: string | null }[];
+  outcomes: { windowPeriods: number; label: string | null; stale?: boolean }[];
   timeframe: Timeframe;
   explanation: string;
 }

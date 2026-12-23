@@ -30,6 +30,15 @@ export interface AtlasConfig {
   requestTimeoutMs: number;
   maxRetries: number;
   scanPages: number;
+  /**
+   * DEPRECATED (v1.6, audit M-14): accepted-and-ignored for backward
+   * compatibility. GeckoTerminal list endpoints expose no page-size
+   * parameter we can rely on, so scan breadth is controlled by scanPages
+   * alone. The field stays in the schema (and is still range-validated) so
+   * existing atlas.config.json files containing it keep loading instead of
+   * tripping unknown-key rejection; it has no effect on behaviour and is
+   * scheduled for removal in the next major config revision.
+   */
   scanPerPage: number;
   minLiquidityUsd: number;
   maxLiquidityUsd: number | null;
@@ -42,6 +51,19 @@ export interface AtlasConfig {
   /** Per-timeframe period parameters (day + hour). */
   timeframes: Record<Timeframe, TimeframeConfig>;
   volumeAccelMultiplier: number;
+  /**
+   * VLR acceleration threshold (audit L-10, spec ambiguity — documented,
+   * not changed here; the gate itself lives in engine.ts): when no valid
+   * liquidity snapshot exists, vlrAccel is null and the VLR check is
+   * SKIPPED (vlrPass=null), so an event-only snapshot still emits a signal;
+   * and a VLR baseline built from a single prior snapshot gates at full
+   * strength, same as one built from many. Recommendation for the engine
+   * owner: decide explicitly whether (a) null-VLR emission should stay
+   * (current, favours recall) and (b) a minimum VLR-baseline sample count
+   * should be required before the gate applies, then record the decision
+   * in docs/METHODOLOGY.md. Until then this multiplier only bites when a
+   * VLR acceleration was actually computed.
+   */
   vlrMultiplier: number;
   priceChangeCapPct: number;
   survivalMinLiquidityUsd: number;
@@ -87,8 +109,8 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.4.1",
-  evaluationVersion: "atlas-eval/1.3.1",
+  engineVersion: "atlas-engine/1.5.0",
+  evaluationVersion: "atlas-eval/1.4.0",
   dbBusyTimeoutMs: 5000,
 };
 
@@ -209,15 +231,82 @@ export function validateConfig(config: AtlasConfig): void {
   if (typeof config.evaluationVersion !== "string" || config.evaluationVersion.length === 0) fail(`evaluationVersion must be a non-empty string`);
 }
 
-/** Base URLs must be https (http only for explicit localhost dev). */
+/** True for IPv4 literals in private / loopback / link-local / CGNAT /
+ * documentation / benchmarking / multicast / reserved ranges. The URL
+ * parser has already normalised exotic forms (0x7f000001, 2130706433,
+ * 0177.0.0.1) to dotted-quad, so a plain range check is sufficient. */
+function isPrivateIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 0 || a === 10 || a === 127) return true; // unspecified-net, private, loopback
+  if (a === 169 && b === 254) return true; // link-local (cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // private
+  if (a === 192 && b === 168) return true; // private
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT shared address space
+  if (a === 192 && b === 0) return true; // 192.0.0.0/24 + TEST-NET-1 192.0.2.0/24
+  if (a === 198 && (b === 18 || b === 19 || b === 51)) return true; // benchmarking + TEST-NET-2
+  if (a === 203 && b === 0) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast + reserved + broadcast
+  return false;
+}
+
+/** True for IPv6 literals that are loopback / unspecified / link-local /
+ * unique-local / multicast / documentation, incl. IPv4-mapped forms. */
+function isPrivateIpv6(hostRaw: string): boolean {
+  const host = hostRaw.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host.includes(":")) return false;
+  if (host === "::1" || host === "::") return true;
+  // IPv4-mapped/compatible: ::ffff:127.0.0.1 or parser-normalised ::ffff:7f00:1
+  const mapped = /^::ffff:(.+)$/.exec(host);
+  if (mapped) {
+    if (isPrivateIpv4(mapped[1])) return true;
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped[1]);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 0xff}.0.0`);
+    }
+    return false;
+  }
+  const first = host.split(":")[0];
+  const head = first === "" ? 0 : parseInt(first, 16);
+  if (Number.isNaN(head)) return false;
+  if ((head & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((head & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((head & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (host.startsWith("2001:db8:") || host === "2001:db8::") return true; // documentation
+  return false;
+}
+
+/**
+ * Base URLs must be https to a PUBLIC host (audit M-14/L-4). The single
+ * exception is the explicit local-dev allowance: http://localhost,
+ * http://127.0.0.1, http://[::1]. Private / loopback / link-local targets
+ * over https are rejected too — an https URL to 169.254.169.254 or
+ * 192.168.x.x is still an SSRF-shaped operator mistake, and TLS does not
+ * make a metadata endpoint safe to call with an API key attached.
+ * Hostnames that merely RESOLVE to private addresses (DNS rebinding) are
+ * not detectable here without a lookup; localhost/*.localhost/*.local
+ * names are rejected outright. Applies to both the GeckoTerminal base URL
+ * (config) and the LLM base URL (env, via llm.ts).
+ */
 export function assertSafeBaseUrl(name: string, v: unknown): void {
   if (typeof v !== "string" || v.length === 0) throw new Error(`Invalid config: ${name} must be a non-empty URL string`);
   let u: URL;
   try { u = new URL(v); } catch { throw new Error(`Invalid config: ${name} is not a valid URL: ${JSON.stringify(v)}`); }
-  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1";
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && local))
+  const host = u.hostname.toLowerCase();
+  const devLocal = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  if (u.protocol === "http:" && devLocal) {
+    if (u.username || u.password) throw new Error(`Invalid config: ${name} must not embed credentials`);
+    return; // explicit local-dev allowance
+  }
+  if (u.protocol !== "https:")
     throw new Error(`Invalid config: ${name} must use https (http only for localhost), got ${u.protocol}//${u.host}`);
   if (u.username || u.password) throw new Error(`Invalid config: ${name} must not embed credentials`);
+  if (devLocal || host.endsWith(".localhost") || host.endsWith(".local"))
+    throw new Error(`Invalid config: ${name} must not point at a local host (${host}); use http://localhost or http://127.0.0.1 for local development`);
+  if (isPrivateIpv4(host) || isPrivateIpv6(host))
+    throw new Error(`Invalid config: ${name} must not point at a private/loopback/link-local address (${host})`);
 }
 
 /** Load atlas.config.json from cwd (or ATLAS_CONFIG path), overlaid on defaults. */
@@ -235,7 +324,11 @@ export function loadConfig(configPath?: string): AtlasConfig {
   // Unknown keys are almost always typos — fail loudly instead of silently
   // running with defaults the operator thinks they changed.
   for (const k of Object.keys(raw)) {
-    if (!(k in DEFAULT_CONFIG)) throw new Error(`Invalid config: unknown key "${k}" in ${path} (typo?)`);
+    // Own-property check ONLY: `k in DEFAULT_CONFIG` also matches inherited
+    // names (__proto__, constructor, toString, hasOwnProperty, ...), which
+    // would let those keys slip past typo rejection (audit M-14).
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, k))
+      throw new Error(`Invalid config: unknown key "${k}" in ${path} (typo?)`);
   }
   if (raw.timeframes !== undefined && (typeof raw.timeframes !== "object" || raw.timeframes === null || Array.isArray(raw.timeframes)))
     throw new Error(`Invalid config: timeframes must be an object`);

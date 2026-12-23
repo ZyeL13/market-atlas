@@ -12,7 +12,7 @@ import { openDb, upsertPool, insertCandles, insertSignal, upsertOutcome, dbStats
 import { loadConfig } from "../dist/src/config.js";
 import { detectSignals, evaluateOutcome } from "../dist/src/engine.js";
 import { makeFixtureCandles, FIXTURE_START_TS } from "../dist/tests/fixture.js";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
@@ -24,16 +24,35 @@ function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
     process.exit(1);
   }
   if (existsSync(target) && !force) {
-    // Inspect WITHOUT migrating/writing: read-only open, count rows if tables exist.
+    // Junk target: refuse cleanly instead of an uncaught stack trace.
+    try {
+      if (statSync(target).size > 0) {
+        const header = readFileSync(target).subarray(0, 16).toString("utf8");
+        if (!header.startsWith("SQLite format 3")) {
+          console.error(`Refusing to run: target ${target} exists and is not a SQLite database.`);
+          process.exit(1);
+        }
+      }
+    } catch (e) {
+      console.error(`Refusing to run: cannot inspect target ${target}: ${e.message}`);
+      process.exit(1);
+    }
+    // Inspect WITHOUT migrating/writing: read-only open, count rows in
+    // EVERY user table (snapshots/raw_responses/excavation_log included —
+    // a DB holding only those is still populated). schema_version alone
+    // is just an empty migrated shell and does not count.
     let rows = 0;
     try {
       const ro = new DatabaseSync(target, { readOnly: true });
-      for (const t of ["pools", "candles", "signals", "outcomes", "reports"]) {
-        const has = ro.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
-        if (has) rows += ro.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+      const tables = ro.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_version'").all();
+      for (const { name } of tables) {
+        rows += ro.prepare(`SELECT COUNT(*) AS n FROM "${name.replaceAll('"', '""')}"`).get().n;
       }
       ro.close();
-    } catch { /* unreadable/empty file: openDb will surface real errors */ }
+    } catch (e) {
+      console.error(`Refusing to run: cannot read target ${target}: ${e.message}`);
+      process.exit(1);
+    }
     if (rows > 0) {
       console.error(`Refusing to run: target ${target} already holds ${rows} rows. Delete it first${allowLive ? " or pass --force" : ""}.`);
       process.exit(1);

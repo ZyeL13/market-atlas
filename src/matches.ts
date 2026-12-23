@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { getCandles, getOutcomes, getSignalById, type SnapshotRow } from "./db.js";
+import { computeOutcomeFingerprint, getCandles, getOutcomes, getSignalById, parseEvidence, type SnapshotRow } from "./db.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
-import type { MatchCandidate } from "./engine.js";
+import { finalObservedCandles, type MatchCandidate } from "./engine.js";
+import { evaluationVersionEquivalent } from "./evaluate.js";
 
 /**
  * Build match candidates from STORED signals for one target signal.
@@ -13,6 +14,14 @@ import type { MatchCandidate } from "./engine.js";
  * it (same pool, detected within one baseline window). Candidates are
  * restricted to the target signal's timeframe: hourly and daily signals
  * never mix in match candidates or overlap exclusion.
+ *
+ * Candidate features use the SAME final-observed filtering as detection:
+ * a partial-observed candle (fetched mid-period, never finalized) supplies
+ * neither a candidate event feature nor baseline volume, exactly as it
+ * could not have fired a signal. Candidate features use the TARGET's
+ * stored baseline length when present (legacy target evidence falls back
+ * to current config) so both sides of the distance share one feature
+ * definition; corrupt candidate evidence excludes the candidate.
  */
 export function buildCandidates(
   db: DatabaseSync,
@@ -21,28 +30,47 @@ export function buildCandidates(
   excludePoolId: number,
   excludeDetectedAt: number,
   timeframe?: Timeframe,
+  nowTs: number = Math.floor(Date.now() / 1000),
 ): MatchCandidate[] {
-  const tf = parseTimeframe(timeframe ?? getSignalById(db, excludeSignalId)?.timeframe ?? "day", "target timeframe");
+  const target = getSignalById(db, excludeSignalId);
+  const tf = parseTimeframe(timeframe ?? target?.timeframe ?? "day", "target timeframe");
   const params = timeframeParams(config, tf);
-  const overlapSeconds = params.baselinePeriods * params.periodSeconds;
+  // Overlap window from the target's stored baseline when it has one.
+  let targetBaseline = params.baselinePeriods;
+  if (target) {
+    try { targetBaseline = parseEvidence(target.evidence_json, target.id).thresholds?.minBaselineCandles ?? params.baselinePeriods; }
+    catch { /* corrupt target evidence: current-config baseline */ }
+  }
+  const overlapSeconds = targetBaseline * params.periodSeconds;
   const rows = db.prepare(
     "SELECT s.*, p.pool_address FROM signals s JOIN pools p ON p.id = s.pool_id WHERE s.id != ? AND s.timeframe = ? ORDER BY s.detected_at ASC",
   ).all(excludeSignalId, tf) as unknown as (import("./db.js").SignalRow & { pool_address: string })[];
   const out: MatchCandidate[] = [];
   for (const r of rows) {
     if (r.pool_id === excludePoolId && Math.abs(r.detected_at - excludeDetectedAt) <= overlapSeconds) continue; // exactly one baseline apart still shares baseline candles // overlapping window
-    const candles = getCandles(db, r.pool_id, tf, r.detected_at);
+    try { parseEvidence(r.evidence_json, r.id); }
+    catch { continue; } // corrupt evidence: not a trustworthy candidate
+    const candles = finalObservedCandles(getCandles(db, r.pool_id, tf, r.detected_at), tf, nowTs);
     const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
       .all(r.pool_id, r.detected_at) as unknown as SnapshotRow[];
-    const feat = computeFeatures(candles, snaps, params.baselinePeriods, params.periodSeconds).find((f) => f.timestamp === r.detected_at);
+    const feat = computeFeatures(candles, snaps, targetBaseline, params.periodSeconds).find((f) => f.timestamp === r.detected_at);
     if (!feat) continue;
     const outcomes = getOutcomes(db, r.id);
     const pick = (w: number): string | null => outcomes.find((o) => o.window_periods === w)?.outcome_label ?? null;
+    // Flag stored outcomes whose input fingerprint went stale (window
+    // revision / threshold change) instead of presenting them as current;
+    // `atlas evaluate` is the recompute point.
+    const stale = (w: number): boolean => {
+      const o = outcomes.find((x) => x.window_periods === w);
+      if (!o) return false;
+      if (!o.input_fingerprint || !evaluationVersionEquivalent(o.evaluation_version, config, tf)) return true;
+      return computeOutcomeFingerprint(db, r, w, { ...config, evaluationVersion: o.evaluation_version }) !== o.input_fingerprint;
+    };
     const windows = params.evaluationWindowsPeriods;
     out.push({
       poolId: r.pool_id, poolAddress: r.pool_address, detectedAt: r.detected_at, features: feat,
       outcome7d: pick(windows[0]), outcome14d: pick(windows[1] ?? windows[0]),
-      outcomes: windows.map((w) => ({ windowPeriods: w, label: pick(w) })),
+      outcomes: windows.map((w) => ({ windowPeriods: w, label: pick(w), stale: stale(w) })),
       timeframe: tf,
     });
   }

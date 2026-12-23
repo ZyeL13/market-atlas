@@ -22,7 +22,7 @@ import { populationStats, formatPopulationStats, honestyReport, formatHonestyRep
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.5.0 (candle finalization, evidence integrity, honest stats; engine 1.4.0, eval 1.3.0)";
+const VERSION = "market-atlas 1.6.0 (provenance, stale-state fingerprints, allowlist LLM validator; engine 1.5.0, eval 1.4.0, schema v4)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; }
 
@@ -90,6 +90,11 @@ function dateStr(ts: number, timeframe: Timeframe = "day"): string {
 }
 
 async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTerminalClient, address: string, timeframe: Timeframe = "day"): Promise<{ poolId: number; candlesNew: number; candlesTotal: number; liquidityUsd: number | null }> {
+  // Provenance: record fetch-START before each API call and stamp the
+  // snapshot/candles with it. A fetch that crosses a period boundary must
+  // not launder its partial in-progress candle into final-observed
+  // evidence by stamping the post-fetch clock.
+  const detailFetchStart = new Date();
   const detail = await client.poolDetail(address);
   const { base, quote } = splitPoolName(detail.name);
   const pool = upsertPool(db, {
@@ -98,14 +103,14 @@ async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTe
     base_token_symbol: detail.baseTokenSymbol ?? base, quote_token_symbol: detail.quoteTokenSymbol ?? quote,
     dex: detail.dex, pool_created_at: detail.poolCreatedAt,
   });
-  const nowTs = Math.floor(Date.now() / 1000);
   if (detail.reserveUsd !== null || detail.volume24hUsd !== null || detail.priceUsd !== null) {
-    insertSnapshot(db, { pool_id: pool.id, timestamp: nowTs, liquidity_usd: detail.reserveUsd, volume_24h: detail.volume24hUsd, price_usd: detail.priceUsd, source: "geckoterminal/pool", ingested_at: utcNow() });
+    insertSnapshot(db, { pool_id: pool.id, timestamp: Math.floor(detailFetchStart.getTime() / 1000), liquidity_usd: detail.reserveUsd, volume_24h: detail.volume24hUsd, price_usd: detail.priceUsd, source: "geckoterminal/pool", ingested_at: detailFetchStart.toISOString() });
   }
+  const ohlcvFetchStart = new Date();
   const ohlcv = timeframe === "hour" ? await client.hourlyOhlcv(address, 1000) : await client.dailyOhlcv(address, 1000);
   const rows: Omit<CandleRow, "id">[] = ohlcv.map((c) => ({
     pool_id: pool.id, timeframe, timestamp: c.timestamp, open: c.open, high: c.high,
-    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: utcNow(),
+    low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: ohlcvFetchStart.toISOString(),
   }));
   const candlesNew = insertCandles(db, rows);
   const candlesTotal = getCandles(db, pool.id, timeframe).length;
@@ -125,8 +130,13 @@ function excavatePool(db: ReturnType<typeof openDb>, config: ReturnType<typeof l
   const nowTs = Math.floor(Date.now() / 1000);
   const finalCandles = candles.filter((c) => isFinalObserved(c, tf, nowTs));
   if (finalCandles.length < params.minCandles) {
+    // Insufficient history is still an excavation verdict: current
+    // detection fires nothing here, so any stored signal for this
+    // pool/timeframe is stale and must be retracted (with its outcomes),
+    // not left for stats/report to keep counting.
+    const retracted = retractStaleSignals(db, pool.id, tf, new Set());
     recordExcavation(db, pool.id, tf, finalCandles.length, 0);
-    return { candles: candles.length, finalCandles: finalCandles.length, minCandles: params.minCandles, detected: [] as ReturnType<typeof detectSignals>, ids: [] as number[], retracted: [] as number[], insufficient: true };
+    return { candles: candles.length, finalCandles: finalCandles.length, minCandles: params.minCandles, detected: [] as ReturnType<typeof detectSignals>, ids: [] as number[], retracted, insufficient: true };
   }
   const detected = detectSignals(pool.pool_address, candles, snaps, config, tf, nowTs);
   const retracted = retractStaleSignals(db, pool.id, tf, new Set(detected.map((d) => d.detectedAt)));
@@ -253,8 +263,8 @@ async function main(): Promise<void> {
       if (!pool) fail(`pool not in database: ${address} — run 'atlas ingest ${address}' first`);
       const r = excavatePool(db, config, pool, tf);
       if (r.insufficient) {
-        emit(flags, { poolAddress: address, timeframe: tf, candles: r.candles, finalCandles: r.finalCandles, minCandles: params.minCandles, signals: [] },
-          `Pool ${address} has only ${r.finalCandles} final ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.`);
+        emit(flags, { poolAddress: address, timeframe: tf, candles: r.candles, finalCandles: r.finalCandles, minCandles: params.minCandles, retractedSignalIds: r.retracted, signals: [] },
+          `Pool ${address} has only ${r.finalCandles} final ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.${r.retracted.length ? ` Retracted stale signal(s): ${r.retracted.join(", ")}.` : ""}`);
         break;
       }
       const human = r.detected.length === 0
@@ -420,11 +430,15 @@ async function main(): Promise<void> {
           const pool = getPoolById(db, poolId);
           if (!pool) continue;
           try {
+            // Fetch-start stamp, same provenance rule as ingest: a repair
+            // fetch crossing a period boundary must not final-launder the
+            // partial candle it observed mid-period.
+            const fetchStart = new Date();
             const ohlcv = tf === "hour" ? await client.hourlyOhlcv(pool.pool_address, 1000) : await client.dailyOhlcv(pool.pool_address, 1000);
             const before = new Map(getCandles(db, poolId, tf).map((c) => [c.timestamp, c.volume]));
             insertCandles(db, ohlcv.map((c) => ({
               pool_id: poolId, timeframe: tf, timestamp: c.timestamp, open: c.open, high: c.high,
-              low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${tf}`, ingested_at: utcNow(),
+              low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${tf}`, ingested_at: fetchStart.toISOString(),
             })));
             for (const c of ohlcv) if (before.has(c.timestamp) && before.get(c.timestamp) !== c.volume) revisedCandles++;
             repairedPools++;

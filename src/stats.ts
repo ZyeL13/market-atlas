@@ -100,13 +100,29 @@ export interface WindowPopulationStats {
 
 export interface TimeframePopulationStats {
   timeframe: Timeframe;
+  /** All stored signals in this timeframe. */
   signalCount: number;
+  /** Stored signals current detection still fires on (the raw/episode population). */
+  currentSignalCount: number;
+  /** Stored signals current detection no longer fires on (data revised /
+   * config changed since storage). Excluded from raw, episodes AND the
+   * null baseline — never counted as a signal in one and a non-signal
+   * candle in the other. Re-excavation retracts them. */
+  staleSignals: number;
   episodeCount: number;
   episodeGapSeconds: number;
   windows: WindowPopulationStats[];
   /** Signals excluded from recomputation due to corrupt evidence. */
   corruptSignals: number;
-  excavationCoverage: { poolsWithCandles: number; excavatedPools: number; signalPools: number };
+  excavationCoverage: {
+    poolsWithCandles: number;
+    /** Pools whose excavation log matches the current final-candle count. */
+    excavatedPools: number;
+    /** Pools excavated once but whose final-candle count has since moved:
+     * coverage is stale, not current — reported, never counted as covered. */
+    staleExcavationPools: number;
+    signalPools: number;
+  };
   rules: { survivalMinVolumeUsd: number; survivalRelativeVolumePct: number; survivalMinLiquidityUsd: number; evaluationVersion: string };
 }
 
@@ -129,11 +145,18 @@ export interface TimeframePopulationStats {
 interface PoolData {
   poolId: number; address: string;
   candles: CandleRow[]; snaps: SnapshotRow[];
+  /** Timestamps current detection fires on. */
   detectedAt: Set<number>;
+  /** Timestamps of ALL stored signals (current, stale, corrupt): none of
+   * them is a "non-signal candle" for the null baseline. */
+  storedSignalAt: Set<number>;
   features: ReturnType<typeof computeFeatures>;
 }
 
-function loadSignalPools(db: DatabaseSync, config: AtlasConfig, timeframe: Timeframe, nowTs: number): PoolData[] {
+function loadSignalPools(
+  db: DatabaseSync, config: AtlasConfig, timeframe: Timeframe, nowTs: number,
+  storedSignals: SignalRow[],
+): PoolData[] {
   const params = timeframeParams(config, timeframe);
   const poolRows = db.prepare(
     "SELECT DISTINCT p.id, p.pool_address FROM pools p JOIN signals s ON s.pool_id = p.id WHERE s.timeframe = ? ORDER BY p.id",
@@ -147,8 +170,9 @@ function loadSignalPools(db: DatabaseSync, config: AtlasConfig, timeframe: Timef
     // Would-be signals under CURRENT detection logic — excluded from null
     // even if never stored (un-excavated spike is not a "non-signal candle").
     const detectedAt = new Set(detectSignals(p.pool_address, candles, snaps, config, timeframe, nowTs).map((d) => d.detectedAt));
+    const storedSignalAt = new Set(storedSignals.filter((s) => s.pool_id === p.id).map((s) => s.detected_at));
     const features = computeFeatures(candles, snaps, params.baselinePeriods, params.periodSeconds);
-    return { poolId: p.id, address: p.pool_address, candles, snaps, detectedAt, features };
+    return { poolId: p.id, address: p.pool_address, candles, snaps, detectedAt, storedSignalAt, features };
   });
 }
 
@@ -179,6 +203,10 @@ function nullBaseline(
       if (f.baselineCount < params.baselinePeriods) continue;
       if (f.completeness < config.minCompleteness) continue;
       if (pool.detectedAt.has(f.timestamp)) continue;
+      // A stored signal candle is never a null observation — including a
+      // STALE stored signal current detection no longer fires on (it is
+      // excluded from raw too; counting it here would double-classify it).
+      if (pool.storedSignalAt.has(f.timestamp)) continue;
       for (const w of params.evaluationWindowsPeriods) {
         const windowEnd = f.timestamp + w * params.periodSeconds;
         if (nowTs < windowEnd) continue;
@@ -203,15 +231,22 @@ export function timeframePopulationStats(
   const params = timeframeParams(config, timeframe);
   const signals = db.prepare("SELECT * FROM signals WHERE timeframe = ? ORDER BY detected_at ASC, id ASC")
     .all(timeframe) as unknown as SignalRow[];
-  const episodes = clusterEpisodes(signals);
-  const pools = loadSignalPools(db, config, timeframe, nowTs);
+  const pools = loadSignalPools(db, config, timeframe, nowTs, signals);
   const poolById = new Map(pools.map((p) => [p.poolId, p]));
+  // Current = current detection still fires at the stored timestamp.
+  // Stale stored signals are excluded from raw/episodes here and from the
+  // null baseline in nullBaseline() — both sides, never one.
+  const isCurrent = (s: SignalRow): boolean => poolById.get(s.pool_id)?.detectedAt.has(s.detected_at) ?? false;
+  const currentSignals = signals.filter(isCurrent);
+  const episodes = clusterEpisodes(currentSignals);
   let corruptSignals = 0;
+  let staleSignals = 0;
   const recomputed = new Map<string, OutcomeLabel>();
   for (const s of signals) {
     let eventVolume: number;
     try { eventVolume = parseEvidence(s.evidence_json, s.id).feature.volume; }
     catch { corruptSignals++; continue; }
+    if (!isCurrent(s)) { staleSignals++; continue; }
     const pool = poolById.get(s.pool_id);
     if (!pool) continue;
     for (const w of params.evaluationWindowsPeriods) {
@@ -243,19 +278,40 @@ export function timeframePopulationStats(
       rate !== null && nullStats.survivalRate !== null ? (rate - nullStats.survivalRate) * 100 : null;
     return {
       windowPeriods: w, raw, episodes: episodeStats,
-      episodeCount: episodes.length, signalCount: signals.length,
+      episodeCount: episodes.length, signalCount: currentSignals.length,
       nullBaseline: nullStats, liftPp: lift(raw.survivalRate), episodeLiftPp: lift(episodeStats.survivalRate),
     };
   });
   const poolsWithCandles = (db.prepare("SELECT COUNT(DISTINCT pool_id) AS n FROM candles WHERE timeframe = ?").get(timeframe) as unknown as { n: number }).n;
+  // Coverage freshness: an excavation only covers the final candles that
+  // existed when it ran (excavation_log.candle_count). If the pool's
+  // current final-candle count has moved since, coverage is STALE —
+  // reported as stale, not silently counted as covered.
   let excavatedPools = 0;
+  let staleExcavationPools = 0;
   try {
-    excavatedPools = (db.prepare("SELECT COUNT(*) AS n FROM excavation_log e WHERE e.timeframe = ? AND EXISTS (SELECT 1 FROM candles c WHERE c.pool_id = e.pool_id AND c.timeframe = e.timeframe)").get(timeframe) as unknown as { n: number }).n;
-  } catch { excavatedPools = 0; }
+    const finalCounts = new Map<number, number>(
+      (db.prepare(`SELECT pool_id, COUNT(*) AS n FROM candles
+        WHERE timeframe = ? AND timestamp + ? <= ? AND unixepoch(ingested_at) >= timestamp + ?
+        GROUP BY pool_id`).all(timeframe, params.periodSeconds, nowTs, params.periodSeconds) as unknown as { pool_id: number; n: number }[])
+        .map((r) => [r.pool_id, r.n]),
+    );
+    const logRows = db.prepare("SELECT pool_id, candle_count FROM excavation_log WHERE timeframe = ?")
+      .all(timeframe) as unknown as { pool_id: number; candle_count: number }[];
+    for (const row of logRows) {
+      if ((finalCounts.get(row.pool_id) ?? 0) === row.candle_count) {
+        const hasCandles = db.prepare("SELECT 1 FROM candles WHERE pool_id = ? AND timeframe = ? LIMIT 1").get(row.pool_id, timeframe);
+        if (hasCandles) excavatedPools++;
+      } else {
+        staleExcavationPools++;
+      }
+    }
+  } catch { excavatedPools = 0; staleExcavationPools = 0; }
   return {
-    timeframe, signalCount: signals.length, episodeCount: episodes.length,
+    timeframe, signalCount: signals.length, currentSignalCount: currentSignals.length,
+    staleSignals, episodeCount: episodes.length,
     episodeGapSeconds: EPISODE_GAP_SECONDS[timeframe], windows, corruptSignals,
-    excavationCoverage: { poolsWithCandles, excavatedPools, signalPools: pools.length },
+    excavationCoverage: { poolsWithCandles, excavatedPools, staleExcavationPools, signalPools: pools.length },
     rules: {
       survivalMinVolumeUsd: config.survivalMinVolumeUsd,
       survivalRelativeVolumePct: config.survivalRelativeVolumePct,
@@ -284,8 +340,8 @@ const liftStr = (x: number | null): string =>
 export function formatPopulationStats(stats: TimeframePopulationStats): string[] {
   const gapLabel = stats.timeframe === "day" ? "7d" : "24h";
   const lines = [
-    `${stats.timeframe}: ${stats.signalCount} signals in ${stats.episodeCount} episodes (same pool, chained gap <= ${gapLabel}; episode outcome = first member with an outcome)`,
-    `  rules (recomputed, same for signal + null): mean volume >= $${stats.rules.survivalMinVolumeUsd} AND >= ${stats.rules.survivalRelativeVolumePct}% of event volume, latest observed liquidity >= $${stats.rules.survivalMinLiquidityUsd} where observed (${stats.rules.evaluationVersion}); null = eligible non-signal candles in signal pools only; excavation coverage ${stats.excavationCoverage.excavatedPools}/${stats.excavationCoverage.poolsWithCandles} pools with candles (${stats.excavationCoverage.signalPools} signal pools)${stats.corruptSignals ? `; ${stats.corruptSignals} corrupt-evidence signal(s) excluded` : ""}`,
+    `${stats.timeframe}: ${stats.currentSignalCount} current signals in ${stats.episodeCount} episodes (same pool, chained gap <= ${gapLabel}; episode outcome = first member with an outcome)${stats.staleSignals ? `; ${stats.staleSignals} stale stored signal(s) excluded from raw, episodes and null (current detection no longer fires — re-excavate to retract)` : ""}`,
+    `  rules (recomputed, same for signal + null): mean volume >= $${stats.rules.survivalMinVolumeUsd} AND >= ${stats.rules.survivalRelativeVolumePct}% of event volume, latest observed liquidity >= $${stats.rules.survivalMinLiquidityUsd} where observed (${stats.rules.evaluationVersion}); null = eligible non-signal candles in signal pools only; excavation coverage ${stats.excavationCoverage.excavatedPools}/${stats.excavationCoverage.poolsWithCandles} pools with candles (${stats.excavationCoverage.signalPools} signal pools)${stats.excavationCoverage.staleExcavationPools ? `; ${stats.excavationCoverage.staleExcavationPools} pool(s) with STALE excavation coverage (final-candle count moved since excavation — not counted as covered)` : ""}${stats.corruptSignals ? `; ${stats.corruptSignals} corrupt-evidence signal(s) excluded` : ""}`,
   ];
   for (const w of stats.windows) {
     lines.push(
