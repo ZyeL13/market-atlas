@@ -362,6 +362,22 @@ export function listSignals(db: DatabaseSync, limit = 50, timeframe?: Timeframe)
   return db.prepare("SELECT * FROM signals ORDER BY detected_at DESC LIMIT ?").all(limit) as unknown as SignalRow[];
 }
 
+/**
+ * ALL signals, oldest first, no cap (audit L2 fix, v1.4.0). Evaluation must
+ * never use the capped newest-first listSignals: once a timeframe passed
+ * 500 signals, the oldest ones fell out of the evaluation window forever
+ * and survival stats silently biased toward recent signals. Oldest-first
+ * also means an interrupted evaluation run leaves the newest pending,
+ * never the oldest.
+ */
+export function listAllSignals(db: DatabaseSync, timeframe?: Timeframe): SignalRow[] {
+  if (timeframe !== undefined) {
+    return db.prepare("SELECT * FROM signals WHERE timeframe = ? ORDER BY detected_at ASC, id ASC")
+      .all(parseTimeframe(timeframe)) as unknown as SignalRow[];
+  }
+  return db.prepare("SELECT * FROM signals ORDER BY detected_at ASC, id ASC").all() as unknown as SignalRow[];
+}
+
 export function upsertOutcome(db: DatabaseSync, o: Omit<OutcomeRow, "id" | "window_periods"> & { window_periods?: number }): number {
   const windowPeriods = o.window_periods ?? o.evaluation_window_days;
   const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version)

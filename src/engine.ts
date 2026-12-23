@@ -156,8 +156,9 @@ export function matchPatterns(
   // Scale: per-feature mean/std across candidates that have the feature.
   const scales: Record<string, { mean: number; std: number }> = {};
   for (const k of keys) {
+    // Candidate population ONLY (audit L8): the target is not a candidate,
+    // so it must not perturb the scale it is measured against.
     const vals = candidates.map((c) => featureVector(c.features)[k]).filter((v): v is number => v !== null);
-    if (targetVec[k] !== null) vals.push(targetVec[k] as number);
     scales[k] = vals.length > 0 ? meanStd(vals) : { mean: 0, std: 1 };
   }
   const scored: PatternMatch[] = [];
@@ -176,7 +177,11 @@ export function matchPatterns(
       used += 1;
     }
     if (used === 0) continue; // no comparable features at all
-    const distance = Math.sqrt(sq / used);
+    // True normalized Euclidean distance (audit L9): sqrt of the summed
+    // squared scaled diffs. The old sqrt(sq/used) was RMS, which halved
+    // the distance at 4 shared features and inflated similarity vs the
+    // documented formula.
+    const distance = Math.sqrt(sq);
     const similarity = 1 / (1 + distance);
     const missing = keys.filter((k) => targetVec[k] === null || vec[k] === null);
     scored.push({

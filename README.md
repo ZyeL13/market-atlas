@@ -22,21 +22,21 @@ Market Atlas discovers overlooked Solana pools, reconstructs their trading histo
 4. **Evaluate** — what happened after similar events: 7d/14d windows (daily) and 24h/72h windows (hourly) labelled `SURVIVED` / `DEAD_END` / `INCONCLUSIVE`. Survival requires mean window volume to clear both a $500 floor and 10% of event-day volume. Missing data is `INCONCLUSIVE`, never `DEAD_END`; a price rise alone is never `SURVIVED`. Rates carry Wilson 95% confidence intervals over conclusive outcomes only.
 5. **Report** — deterministic Markdown Field Reports from stored evidence, plus optional LLM narration validated number-by-number against the deterministic payload, with automatic fallback. Any signal can be **replayed** from point-in-time data only — no look-ahead — to prove the detection was knowable at the time.
 
-## Live data (as of 14 Dec 2026, 05:49 WIB)
+## Live data (as of 23 Dec 2026, 18:28 WIB; packaging-time figures were 14 Dec)
 
 The database accumulates continuously via a 6-hourly scan. At packaging time:
 
 | Metric | Value |
 |---|---:|
-| Pools tracked | 52 |
-| Candles stored | 16,231 (2,017 daily + 14,214 hourly) |
-| Liquidity snapshots | 242 |
-| Signals detected | 587 (46 daily + 541 hourly) |
-| Outcome windows evaluated | 1,092 (909 SURVIVED · 169 DEAD_END · 14 INCONCLUSIVE) |
-| Conclusive survival rate | 84.3% (Wilson 95% CI 82.0–86.4%, n=1,078) |
-| Raw API responses preserved | 549 |
+| Pools tracked | 161 |
+| Candles stored | 58,009 (6,657 daily + 51,352 hourly) |
+| Liquidity snapshots | 1,808 |
+| Signals detected | 1,785 (129 daily in 96 episodes + 1,656 hourly in 381 episodes) |
+| Outcome windows evaluated | 3,483 (2,758 SURVIVED · 498 DEAD_END · 227 INCONCLUSIVE) |
+| VLR coverage | 92/1,785 signals (5.2%) |
+| Raw API responses preserved | 1,000 (retention cap) |
 
-Survival by window: daily 7d **90.7%** (39/43), daily 14d **89.7%** (35/39); hourly 24h **84.9%** (443/522 conclusive, 12 inconclusive), hourly 72h **82.7%** (392/474 conclusive, 2 inconclusive). These are measurements of what happened after past events under the stated rules — not predictions.
+Survival by window, raw signals vs episodes vs null baseline (same survival rules on every eligible non-signal candle; v1.4.0): daily 7d raw **92.6%** / episodes **94.4%** / null **98.3%**; daily 14d **93.0% / 92.9% / 98.9%**; hourly 24h **84.2% / 76.5% / 87.4%**; hourly 72h **84.0% / 76.7% / 88.9%**. The null baseline beats the signal at every window — partly mechanical (an ordinary candle's 10%-of-event survival bar is far lower than a spike's), partly selection. **Selection bias: pools enter from trending/new lists, so these are conditional survival rates among discovered pools; pools that died before trending are never observed.** These are measurements of what happened after past events under the stated rules — not predictions. Run `atlas honesty` for the full readout.
 
 ## How CoinGecko data is used
 
@@ -56,14 +56,14 @@ One Phase 0 finding shaped the design: **OHLCV carries no historical liquidity**
 - **CLI-first** (`atlas` commands below, all `--json`-capable), minimalist **read-only web dashboard** secondary (`atlas serve`, GET-only API over stored data).
 - **Deterministic core**: detection, matching, evaluation, confidence intervals, and replay are pure functions of stored data + `atlas.config.json` thresholds. Engine/evaluation versions are stamped on every signal/outcome.
 - **LLM as narrator only**: receives a compact validated JSON payload (≤12,000 chars, no raw candles); output is validated against payload numbers (no invented figures, no BUY/SELL, no accumulation claims, six required sections); any failure falls back to the deterministic report and records why.
-- **88 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, and clean-clone demo tests.
+- **96 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, and clean-clone demo tests.
 
 ## Quick start
 
 ```bash
 node --version   # >= 24 (uses built-in node:sqlite, no native deps)
 npm ci
-npm test         # build + 88 tests
+npm test         # build + 96 tests
 npm run demo     # reproducible demo: rebuilds DB from shipped data/raw, no API key needed
 npm run build
 node dist/src/cli.js init
@@ -75,6 +75,8 @@ node dist/src/cli.js replay <signal-id>        # point-in-time reconstruction pr
 node dist/src/cli.js report <signal-id>        # deterministic Field Report
 node dist/src/cli.js serve                     # read-only dashboard at http://127.0.0.1:3000
 node dist/src/cli.js status
+node dist/src/cli.js honesty                    # coverage, episodes, null baseline, selection bias, limits
+node dist/src/cli.js backup                     # VACUUM INTO data/backups/, integrity-checked
 node dist/src/cli.js ingest <pool-address> --timeframe hour
 node dist/src/cli.js excavate <pool-address> --timeframe hour
 node dist/src/cli.js evaluate --timeframe hour # 24h / 72h outcomes
@@ -87,7 +89,8 @@ See [DEMO.md](DEMO.md) for the guided demo, [docs/METHODOLOGY.md](docs/METHODOLO
 - Signals mean *unusual turnover* — volume far above baseline with a small price move. That is **not** evidence of accumulation and says nothing about buyer/seller dominance; OHLCV alone cannot show that, and the reports say so.
 - No price prediction, no BUY/SELL, no trading. Survival rates describe the past under explicit rules, with Wilson CIs and sample sizes attached.
 - Missing data is never fabricated: incomplete history fails completeness gates or yields `INCONCLUSIVE`; historical liquidity is `null`, not estimated.
-- Hourly signals cluster heavily in volatile episodes (consecutive hours are not independent samples); daily matching still has a modest sample (46 signals). Similarity scores are explainable but low-information, and are flagged as such.
+- Hourly signals cluster heavily in volatile episodes (1,656 hourly signals = 381 episodes at 23 Dec 2026); episode survival and a null baseline are reported alongside raw rates, and the null baseline currently beats the signal at every window (see Live data). Similarity scores are explainable but low-information, and are flagged as such.
+- Selection bias: pools are discovered via trending/new lists, so survival is conditional on discovery — pools that died before trending are never observed.
 - Trending/new pools are often only days old; minimum-history gates skip them honestly instead of inventing history.
 
 ## Built during the hackathon
@@ -111,7 +114,9 @@ Market Atlas was started on **10 Dec 2026** for the Superteam × CoinGecko Long 
 | `atlas replay <signal-id>` | Reconstruct a signal from point-in-time data only |
 | `atlas report <signal-id> [--llm] [--out file]` | Field Report (deterministic Markdown, or LLM-narrated with `--llm`) |
 | `atlas serve [--port N] [--host H]` | Read-only web dashboard (default http://127.0.0.1:3000) |
-| `atlas status [--timeframe day\|hour]` | Ingestion + database health, per-timeframe breakdown |
+| `atlas status [--timeframe day\|hour]` | Ingestion + database health, per-timeframe breakdown, raw/episode/null survival |
+| `atlas honesty` | One-screen honesty readout: VLR coverage, unevaluated signals, episodes, null baseline, selection bias, limits |
+| `atlas backup [dest-dir]` | Consistent SQLite backup (VACUUM INTO + integrity check, default `data/backups/`) |
 | `atlas export <signal-id> [--out file]` | Evidence as JSON (default) or Markdown (`.md` out) |
 
 All commands accept `--json` for machine-readable output and exit non-zero on failure. `--timeframe` accepts only `day` or `hour` — anything else is a loud error. Compare/export/replay/report use the signal's own timeframe (a mismatched `--timeframe` on compare/export is rejected). Hourly and daily signals never mix in pattern matching. The database path can be overridden with `ATLAS_DB` (used by the demo for the separate fixture DB).
@@ -139,13 +144,13 @@ SQLite (`data/market-atlas.db`, schema v2, migrations in `src/db.ts`, canonical 
 
 - Survival requires mean volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (`survivalRelativeVolumePct`, since v1.2.0), plus the $1000 liquidity rule where snapshot data exists. With the broader pool set accumulated since, outcomes discriminate: 169 DEAD_END windows recorded by 14 Dec 2026.
 - VLR is null for historical signals unless a liquidity snapshot existed at or before the event (6 of 587 signals non-null as of 14 Dec 2026); snapshots accumulate over real operation (242 recorded).
-- Hourly signals cluster in volatile episodes; consecutive hours are not independent. Daily pattern matching has 46 live signals. Wilson CIs are reported and flagged when n is small.
+- Hourly signals cluster in volatile episodes (381 episodes for 1,656 signals); episode + null-baseline rates are reported with raw rates since v1.4.0. Wilson CIs are reported and flagged when n is small.
 - Hourly history caps at ~1000 candles/pool (~41 days); pools younger than 169 hours cannot be excavated hourly.
 
 ### Layout
 
 ```
-src/          config, timeframe, db+migrations, gecko client, features, engine, matches, replay, report, llm, web, cli, evaluate
+src/          config, timeframe, db+migrations, gecko client, features, engine, matches, replay, report, llm, web, cli, evaluate, stats (episodes/null/honesty), backup
 tests/        node:test suites + deterministic fixture generator
 scripts/      demo.sh, load-fixture.mjs (labelled simulated data, separate DB), rebuild-db-from-raw.mjs (rebuild a working DB from shipped data/raw, no live API calls)
 web/          index.html (static single-page dashboard, no build step)
@@ -154,7 +159,11 @@ examples/     live evidence + Field Reports (signal #1: deterministic + LLM-narr
 migrations/   001_initial_schema.sql, 002_hourly_timeframe.sql
 ```
 
-### Acceptance status (2026-12-12, hourly support v1.3.0)
+### Acceptance status (2026-12-23, statistics + ops v1.4.0)
+
+Post-hackathon upgrade (Superteam Long Tail closed 22 Dec, no win): audit LOWs L2/L7/L8/L9/L16 fixed, episode clustering + null baseline + selection-bias statements everywhere survival is shown, `atlas backup` + `atlas honesty`. Live: backup taken first (35,168,256 bytes, integrity ok), then evaluate computed **864 previously-capped hourly outcome windows** (670 SURVIVED · 170 DEAD_END · 24 INCONCLUSIVE; daily nothing pending) — outcomes 2,619 → 3,483, elapsed windows missing an outcome now 0. Null baseline beats raw signal survival at every window (see Live data) — reported as-is, not tuned away. Tests: 96/96 pass. Not pushed to GitHub.
+
+### Previously (2026-12-12, hourly support v1.3.0)
 
 Hourly live verification passed: 5,221 hourly candles ingested across the 8 live pools, 184 hourly signals excavated, 345 hourly outcome windows evaluated (85.8% survival, conclusive), daily data verified byte-identical before/after (daily outcomes still stamped atlas-eval/1.1.0 — not churned by the 1.2.0 bump). Tests: 88/88 pass. `npm run demo` verified from a clean copy (rebuild reproduces the live DB incl. hourly rows, exit 0).
 

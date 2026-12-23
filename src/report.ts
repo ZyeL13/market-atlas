@@ -4,6 +4,7 @@ import { parseTimeframe, windowLabel } from "./timeframe.js";
 import { getOutcomes, getPoolById, getSignalById } from "./db.js";
 import { patternStats } from "./engine.js";
 import { replaySignal } from "./replay.js";
+import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
 
 /**
  * Deterministic Markdown Field Report. No LLM, no invented numbers:
@@ -81,6 +82,9 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
         (stats.conclusive < 10 ? "Sample size is small — do not treat this rate as reliable." : "")));
   }
   lines.push("");
+  lines.push(`Population context (${tf}, all stored signals — raw vs episodes vs null baseline under the same survival rules):`);
+  for (const l of formatPopulationStats(timeframePopulationStats(db, config, tf, Math.floor(Date.now() / 1000)))) lines.push(`- ${l}`);
+  lines.push("");
   lines.push("## 5. Evidence Supporting the Finding");
   lines.push("");
   lines.push(`- Signal ID: ${signal.id}; detection reproduced from point-in-time data: ${replay.reproduced ? "yes" : "NO — see replay notes"}.`);
@@ -92,6 +96,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("");
   lines.push("- Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event. Do not read a VLR into this report where none is stated.");
   lines.push("- A high historical survival rate is not a prediction guarantee; sample sizes here are small and the market regime may differ.");
+  lines.push(`- ${SELECTION_BIAS_NOTE}`);
   lines.push("- This report makes no BUY/SELL recommendation and no prediction. It describes what was observed and what happened after similar past events, nothing more.");
   for (const n of replay.notes) lines.push(`- ${n}`);
   lines.push("");

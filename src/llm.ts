@@ -128,6 +128,7 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
     limitations: [
       "Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event.",
       "A high historical survival rate is not a prediction guarantee; sample sizes are small and the market regime may differ.",
+      "Selection bias: pools enter from trending/new lists, so survival here is conditional on a pool being discovered — pools that died before trending are never observed.",
       tf === "day"
         ? "Survival requires mean daily volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-day volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes."
         : "Survival requires mean hourly volume over the evaluation window to clear BOTH the absolute $500 floor AND 10% of the event-hour volume (survivalRelativeVolumePct), plus $1000 latest liquidity where observed — the absolute floor alone barely discriminates at these volumes.",

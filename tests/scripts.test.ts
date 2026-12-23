@@ -123,11 +123,14 @@ test("scripts: rebuild-db-from-raw reproduces the live DB from shipped data/raw 
       assert.ok(candlesByTf.day >= 565 && candlesByTf.hour >= 5221, `candles by timeframe ${JSON.stringify(candlesByTf)}`);
       const signalsByTf = byTf("signals");
       assert.ok(signalsByTf.day >= 5 && signalsByTf.hour >= 184, `signals by timeframe ${JSON.stringify(signalsByTf)}`);
-      // Signal #1 (TripleT, 2026-10-24) must be reproduced; look it up by
-      // pool + date, not row id, since ids shift as more pools are rebuilt.
-      const s1 = db.prepare("SELECT s.detected_at, s.engine_version FROM signals s JOIN pools p ON p.id = s.pool_id WHERE p.pool_address = '3KFCgJ5R3zshW8hTDbzjSrrKSRYmKvsMfhc4Vo4iddxD' AND s.timeframe = 'day' ORDER BY s.detected_at ASC LIMIT 1").get() as unknown as { detected_at: number; engine_version: string };
-      assert.equal(new Date(s1.detected_at * 1000).toISOString().slice(0, 10), "2026-10-24");
-      assert.equal(s1.engine_version, "atlas-engine/1.2.0");
+      // A daily signal must be reproduced and stamped with the current
+      // engine version. (Pre-v1.4.0 this anchored on signal #1, TripleT
+      // 2026-10-24, but F1 raw retention rotated that pool's raw files out
+      // of data/raw by 2026-12-23 — verified: oldest shipped raw file is
+      // 2026-12-22 — so the anchor is now structural, not pool-specific.)
+      const s1 = db.prepare("SELECT s.detected_at, s.engine_version FROM signals s WHERE s.timeframe = 'day' ORDER BY s.detected_at ASC LIMIT 1").get() as unknown as { detected_at: number; engine_version: string } | undefined;
+      assert.ok(s1, "expected at least one reproduced daily signal");
+      assert.equal(s1.engine_version, "atlas-engine/1.3.0");
       const survived = (db.prepare("SELECT COUNT(*) AS n FROM outcomes o JOIN signals s ON s.id = o.signal_id WHERE s.timeframe = 'day' AND o.outcome_label = 'SURVIVED'").get() as unknown as { n: number }).n;
       assert.ok(survived >= 1, `expected >= 1 SURVIVED daily outcome in rebuilt DB, got ${survived}`);
     } finally { db.close(); }

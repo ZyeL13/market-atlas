@@ -41,7 +41,7 @@ The signal means *unusual turnover*: volume far above its recent baseline while 
 
 ## Pattern matching
 
-For a target event, every other stored signal **of the same timeframe** is a candidate, except the target itself and windows overlapping it (same pool, detected within one baseline window: 14 days daily, 168 hours hourly). Each event is a feature vector: log₁₀(volume acceleration), price change %, volatility %, log₁₀(VLR acceleration) where available. Distance is **normalized Euclidean distance**: each feature is scaled by the candidate population's standard deviation, and features missing on either side are **excluded from the comparison and named in the explanation — never imputed**. Similarity = 1 / (1 + distance), in [0, 1]. The explanation string states the distance, the shared features, and any exclusions, so any match can be audited by hand.
+For a target event, every other stored signal **of the same timeframe** is a candidate, except the target itself and windows overlapping it (same pool, detected within one baseline window: 14 days daily, 168 hours hourly). Each event is a feature vector: log₁₀(volume acceleration), price change %, volatility %, log₁₀(VLR acceleration) where available. Distance is **normalized Euclidean distance** (true Euclidean since v1.4.0, audit L9 — earlier versions reported RMS, which inflated similarity; scaling excludes the target from the candidate population since v1.4.0, audit L8): each feature is scaled by the candidate population's standard deviation, and features missing on either side are **excluded from the comparison and named in the explanation — never imputed**. Similarity = 1 / (1 + distance), in [0, 1]. The explanation string states the distance, the shared features, and any exclusions, so any match can be audited by hand.
 
 ## Outcome evaluation (daily 7d/14d, hourly 24h/72h)
 
@@ -57,6 +57,15 @@ Each window is stored separately (`outcomes` table, `window_periods` in periods 
 
 Counts of SURVIVED / DEAD_END / INCONCLUSIVE, survival rate computed on **conclusive outcomes only**, and a **Wilson 95% confidence interval** (z = 1.96) for that rate. Coverage = conclusive / total. Reports state the sample size and warn explicitly when n < 10. A high survival rate is not a prediction guarantee.
 
+### Episodes and null baseline (v1.4.0)
+
+Raw signal outcomes are **not independent observations** — hourly signals cluster in volatile episodes, so a Wilson interval over raw outcomes is too optimistic. Two deterministic corrections are reported wherever survival is shown (`atlas status`, `atlas honesty`, Field Reports, web overview):
+
+- **Episodes**: signals from the same pool + timeframe chained by detection gap (hourly: ≤24h between consecutive signals; daily: ≤7d, the shortest daily evaluation window) form one episode. Chaining means an episode can span longer than one gap. The episode's outcome is its **first** signal's outcome (the onset is the observation; later cluster members are the same event still unfolding). Episode survival is the defensible sample size.
+- **Null baseline**: the identical survival rules ($500 floor AND 10% of the event candle's volume, plus the liquidity rule where snapshots exist) applied to **every eligible non-signal candle** in the same pools — eligible meaning ≥ baselinePeriods prior candles, completeness ≥ `minCompleteness`, and the evaluation window fully elapsed. No sampling, no cap. Lift = signal (or episode) survival minus null survival, in percentage points. Caveats, stated in the output: null candles overlap each other and signal windows (base-rate comparator, not a clean control group), and the comparison is partly mechanical — an ordinary candle's 10%-of-event bar is far lower than a spike signal's, so negative lift does not prove the signal is harmful.
+
+**Selection bias**: pools enter the database from trending/new lists, so every survival rate is **conditional survival among discovered pools** — pools that died before ever trending are never observed. This statement is printed wherever a survival headline appears.
+
 ## Evidence replay
 
 `atlas replay <signal-id>` re-runs detection using only rows with timestamp ≤ the signal's `detected_at` (point-in-time cutoff). Historical matches are restricted to same-timeframe events strictly before the cutoff, with the same overlap exclusion as `compare` (same-pool signals within one baseline window of the target are excluded — v1.2.0, audit M4; generalized to hourly in v1.3.0), and a match's outcome is shown only if its full evaluation window had elapsed by the cutoff ("not yet known at detection time" otherwise). Tests inject a huge future candle and assert the replay is byte-identical.
@@ -69,10 +78,12 @@ The LLM is a narrative layer only, never the analytical authority. It receives t
 
 `atlas serve` exposes stored data read-only (see `docs/API.md`). The dashboard shows overview totals, survival statistics, recent investigations, and per-signal detail (metrics, evidence timeline, matches, outcomes, Field Report). It runs no calculations of its own: counts are database reads and matches reuse the CLI's shared matching path. The report endpoint serves the latest **LLM** (non-fallback) report when one exists and falls back to the latest deterministic row only when no LLM report exists — so a no-key `--llm` fallback can never shadow a validated live LLM report (v1.2.0, audit W1).
 
-## Known limitations (2026-12-10, updated for v1.3.0)
+## Known limitations (2026-12-10, updated for v1.4.0)
 
 - **Relative survival rule — applied in v1.2.0.** `survivalMinVolumeUsd` ($500) is now a secondary minimum alongside the relative rule (mean window volume ≥ 10% of event-day volume, `survivalRelativeVolumePct`). The live run's 10 windows were re-evaluated under atlas-eval/1.1.0 and all remain SURVIVED (post-event means ran 15.6–77.7% of event-day volume; closest margin: signal #1, 14d, 15.6% vs the 10% bar), so the stricter rule did not flip any recorded outcome. The $1000 liquidity rule is unchanged.
 - **VLR is null for all historical signals** until the operator accumulates daily liquidity snapshots by running `atlas ingest` over time. This is a data-availability fact, not a bug.
 - **Small daily match population.** 5 live daily signals means daily pattern matching has few candidates; similarity scores are honest but low-information until the database grows. Hourly is the opposite: 184 live hourly signals (2026-12-12) from 5 pools, heavily clustered in volatile episodes — consecutive-hour signals from one episode are not independent observations, and the 168h overlap exclusion only removes same-pool candidates, it does not de-cluster the population.
 - **Hourly history is short.** ~1000 hourly candles per pool (~41 days) caps hourly excavation; pools younger than 169 hours cannot be excavated hourly at all (3 of the 8 live pools on 2026-12-12). Structure inside one hour remains invisible.
 - **GeckoTerminal history caps at ~6 months daily / ~41 days hourly** (limit 1000 candles per call either way); pools older than that cannot be fully backfilled from this source.
+
+- **Null baseline beats the signal (live, 2026-12-23).** After the L2 fix evaluated all 1,656 hourly signals, null-baseline survival exceeded raw signal survival at every window (daily 7d: null 98.3% vs raw 92.6%; hourly 72h: null 88.9% vs raw 84.0%, episodes 76.7%). Partly mechanical (see above), partly selection: these pools generally stay active. The honest claim is now "unusual turnover events are followed by continued activity at rates below the pools' own base rate under an event-relative survival definition" — not that the signal predicts survival.

@@ -80,11 +80,41 @@ export function normalizePool(item: unknown): PoolInfo {
   };
 }
 
+/**
+ * Normalize a pool LIST response, skipping malformed items (audit L16).
+ * One bad item must not abort the whole scan — same skip-malformed policy
+ * as normalizeOhlcv. Skipped items are counted and reported by the caller,
+ * never silently dropped. (Single-pool detail still throws via
+ * normalizePool: there, a malformed response IS the whole answer.)
+ */
+export function normalizePoolList(data: unknown): { pools: PoolInfo[]; skipped: number } {
+  if (!Array.isArray(data)) throw new GeckoError("pool list response missing data array");
+  const pools: PoolInfo[] = [];
+  let skipped = 0;
+  for (const item of data) {
+    try {
+      pools.push(normalizePool(item));
+    } catch {
+      skipped++;
+    }
+  }
+  return { pools, skipped };
+}
+
 /** Split "BASE / QUOTE" pool name into symbols. */
 export function splitPoolName(name: string): { base: string | null; quote: string | null } {
   const parts = name.split("/").map((s) => s.trim()).filter(Boolean);
   return { base: parts[0] ?? null, quote: parts[1] ?? null };
 }
+
+/**
+ * Sane unix-SECONDS timestamp range for candles (audit L7). The lower bound
+ * predates Solana (2020) with margin; the upper bound (2100) rejects
+ * millisecond-scale timestamps (~1.7e12), which would otherwise silently
+ * break completeness and render dates centuries out.
+ */
+export const MIN_CANDLE_TIMESTAMP = 1420070400; // 2015-01-01 UTC
+export const MAX_CANDLE_TIMESTAMP = 4102444800; // 2100-01-01 UTC
 
 /** Validate + normalize an OHLCV list: [ts, open, high, low, close, volume]. Skips malformed rows, never invents values. */
 export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
@@ -100,6 +130,13 @@ export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
     if (!Array.isArray(row) || row.length < 6) continue; // malformed row: skip, do not zero-fill
     const [ts, o, h, l, c, v] = row;
     if (!isFiniteNumber(ts) || !isFiniteNumber(o) || !isFiniteNumber(h) || !isFiniteNumber(l) || !isFiniteNumber(c) || !isFiniteNumber(v)) continue;
+    // L7: reject absurd timestamps and impossible values instead of letting
+    // them drag baselines or break completeness. Prices must be > 0 (a zero
+    // price is a broken row, and price-change math divides by open).
+    // Volume may be exactly 0 — a period with no trades is legitimate data,
+    // not corruption — but never negative.
+    if (!Number.isInteger(ts) || ts < MIN_CANDLE_TIMESTAMP || ts > MAX_CANDLE_TIMESTAMP) continue;
+    if (o <= 0 || h <= 0 || l <= 0 || c <= 0 || v < 0) continue;
     if (h < Math.max(o, c) || l > Math.min(o, c)) continue; // internally inconsistent candle: skip
     out.push({ timestamp: ts, open: o, high: h, low: l, close: c, volume: v });
   }
@@ -211,18 +248,14 @@ export class GeckoTerminalClient {
     } catch { /* audit persistence must never break ingestion */ }
   }
 
-  async trendingPools(page = 1): Promise<PoolInfo[]> {
+  async trendingPools(page = 1): Promise<{ pools: PoolInfo[]; skipped: number }> {
     const json = await this.get(`/networks/${this.config.network}/trending_pools?page=${page}`);
-    const data = (json as Record<string, unknown>).data;
-    if (!Array.isArray(data)) throw new GeckoError("trending_pools response missing data array");
-    return data.map(normalizePool);
+    return normalizePoolList((json as Record<string, unknown>).data);
   }
 
-  async newPools(page = 1): Promise<PoolInfo[]> {
+  async newPools(page = 1): Promise<{ pools: PoolInfo[]; skipped: number }> {
     const json = await this.get(`/networks/${this.config.network}/new_pools?page=${page}`);
-    const data = (json as Record<string, unknown>).data;
-    if (!Array.isArray(data)) throw new GeckoError("new_pools response missing data array");
-    return data.map(normalizePool);
+    return normalizePoolList((json as Record<string, unknown>).data);
   }
 
   async poolDetail(poolAddress: string): Promise<PoolInfo> {

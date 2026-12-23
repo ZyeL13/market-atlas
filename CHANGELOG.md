@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.0 — 2026-12-23 (correctness LOWs + episode/null statistics + backup/honesty)
+
+Post-hackathon upgrade after Superteam Long Tail closed (22 Dec, no win). Engine `atlas-engine/1.3.0` (matching changed); evaluation rules unchanged, so `atlas-eval/1.2.0` stays — no outcome churn. Thresholds untouched.
+
+- **L2 — evaluate cap removed** (`src/evaluate.ts`, `listAllSignals` in `src/db.ts`): evaluation used the 500 most recent signals per timeframe; every older signal was permanently excluded (442 hourly signals had no outcomes at 23 Dec). Now ALL signals, oldest first. Regression test with 505 signals. Live: backup first, then **864 hourly windows evaluated** (670 SURVIVED · 170 DEAD_END · 24 INCONCLUSIVE), outcomes 2,619 → 3,483, elapsed-but-unevaluated windows 0.
+- **L16 — malformed pool items skipped** (`normalizePoolList`): one bad item in a trending/new list no longer aborts the scan; skipped items are counted (`skippedMalformed` in scan output).
+- **L7 — OHLCV validation**: rows with non-positive prices, negative volume, or timestamps outside 2015–2100 unix seconds (rejects millisecond timestamps) are skipped. Zero volume is kept — a no-trade period is legitimate data.
+- **L8/L9 — matching**: candidate-population std now excludes the target; distance is true normalized Euclidean (was RMS, inflating similarity). Similarity values drop where >1 feature is shared; stored evidence/outcomes are unaffected (matches are computed on read).
+- **Episode clustering** (`src/stats.ts`): same pool+timeframe signals chained by gap (hourly ≤24h, daily ≤7d) = one episode; episode outcome = first signal's. Live: 129 daily signals = 96 episodes, 1,656 hourly = 381 episodes.
+- **Null baseline**: identical survival rules on every eligible non-signal candle in the same pools (no sampling). Live result is uncomfortable and reported as-is: null survival beats raw signal survival at every window (daily 7d 98.3% vs 92.6%; hourly 72h 88.9% vs 84.0%, episodes 76.7%). Partly mechanical (ordinary candle's 10% bar is far lower than a spike's), partly selection — caveats printed with the numbers.
+- **Selection bias stated wherever survival appears** (status, honesty, Field Reports, LLM limitations, web overview, README): rates are conditional on discovery via trending/new lists.
+- **`atlas backup [dest-dir]`**: `VACUUM INTO` copy under `data/backups/` (gitignored), integrity-checked, refuses overwrite, prints path+size. Live backup: 35,168,256 bytes, integrity ok.
+- **`atlas honesty`**: counts, VLR coverage (live 92/1,785 = 5.2%), signals without outcomes, missing elapsed windows, raw/episode/null survival + lift, retention caps, known limits. `atlas status` and Field Reports carry the population lines too; web `/api/overview` gains `population` + `selectionBias`.
+- **Rebuild test anchor**: F1 raw retention rotated signal #1's pool out of shipped `data/raw` (oldest file now 2026-12-22), so the M-DEMO test's pool-specific assertion became structural (floors unchanged; rebuild still reproduces 29 pools / 362 signals / 651 outcomes from shipped raw).
+- **Tests: 96/96 pass** (88 + 8 new in `tests/upgrade-v14.test.ts`). Not pushed to GitHub.
+
 ## 1.3.0 — 2026-12-12 (hourly-candle CLI support)
 
 - **Timeframe first-class** (`src/timeframe.ts`, new): exactly two timeframes, `day` (86400s) and `hour` (3600s). Every period-based parameter — baseline length, evaluation windows, overlap exclusion, completeness window — is expressed in periods of the signal's timeframe. Invalid timeframe values fail loudly everywhere (CLI flag, config, DB insert), never coerced. Daily detection/evaluation semantics are unchanged; evidence gains an additive `timeframe` field.

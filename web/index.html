@@ -57,6 +57,8 @@
         <div class="card"><b>${o.raw_responses}</b><span>raw API responses preserved</span></div>
       </div>
       <p class="muted">Outcomes: ${s.survived} SURVIVED · ${s.deadEnd} DEAD_END · ${s.inconclusive} INCONCLUSIVE. Wilson 95% CI: ${s.wilson95 ? pct(s.wilson95.lower) + '–' + pct(s.wilson95.upper) : 'n/a'}.${s.conclusive < 10 ? ' Sample size is small — do not treat this rate as reliable.' : ''}</p>
+      <p class="muted">${['day','hour'].map(tf => { const p = o.population[tf]; const w = p.windows[p.windows.length-1]; return tf + ': ' + p.signalCount + ' signals in ' + p.episodeCount + ' episodes · longest-window survival raw ' + pct(w.raw.survivalRate) + ' · episodes ' + pct(w.episodes.survivalRate) + ' · null baseline ' + pct(w.nullBaseline.survivalRate); }).join('<br>')}</p>
+      <p class="warn">${esc(o.selectionBias)}</p>
       <p class="warn">How to read this: SURVIVED means mean volume over the window stayed at or above both $500 and 10% of event-day volume (relative rule, atlas-eval/1.2.0). The rate is correct under the stated rule, not a prediction. Hourly signals cluster in volatile episodes, so they are not independent observations.</p>
       <h2>Recent investigations</h2>
       ${o.recentSignals.length === 0 ? '<p class="muted">No signals yet — run <code>atlas scan</code> then <code>atlas excavate &lt;pool&gt;</code>.</p>' : `

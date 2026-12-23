@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { getOutcomes, listSignals, upsertOutcome, utcNow, type CandleRow, type SnapshotRow } from "./db.js";
+import { getOutcomes, listAllSignals, upsertOutcome, utcNow, type CandleRow, type SnapshotRow } from "./db.js";
 import { evaluateOutcome, type OutcomeLabel } from "./engine.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
 
@@ -47,7 +47,10 @@ export function evaluatePendingOutcomes(
   nowTs: number,
   timeframe?: Timeframe,
 ): EvaluationResult[] {
-  const signals = listSignals(db, 500, timeframe);
+  // ALL signals, oldest first (L2 fix): the old listSignals(db, 500, ...)
+  // cap permanently excluded every signal older than the 500 most recent
+  // in its timeframe from ever being evaluated.
+  const signals = listAllSignals(db, timeframe);
   const results: EvaluationResult[] = [];
   for (const s of signals) {
     const tf = parseTimeframe(s.timeframe, "signal timeframe");

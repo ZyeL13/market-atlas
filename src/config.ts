@@ -87,7 +87,7 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.2.0",
+  engineVersion: "atlas-engine/1.3.0",
   evaluationVersion: "atlas-eval/1.2.0",
   dbBusyTimeoutMs: 5000,
 };

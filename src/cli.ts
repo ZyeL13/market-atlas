@@ -16,9 +16,11 @@ import { buildFieldReport } from "./report.js";
 import { generateFieldReport, resolveLlmProvider } from "./llm.js";
 import { evaluatePendingOutcomes } from "./evaluate.js";
 import { serveAtlas } from "./web.js";
+import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, SELECTION_BIAS_NOTE } from "./stats.js";
+import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.3.0 (hourly-candle support, engine/eval 1.2.0)";
+const VERSION = "market-atlas 1.4.0 (episode/null-baseline stats, backup, honesty; engine 1.3.0, eval 1.2.0)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; }
 
@@ -113,7 +115,9 @@ async function main(): Promise<void> {
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
       `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
-      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown)\n` +
+      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + raw/episode/null survival)\n` +
+      `  honesty                 One-screen honesty readout: coverage, episodes, null baseline, selection bias, limits\n` +
+      `  backup [dest-dir]       Consistent SQLite backup (VACUUM INTO + integrity check; default <db-dir>/backups)\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
       `  version                 Print version\n` +
       `\nLLM report: set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) to enable --llm. Without a key, --llm falls back to the deterministic report and says so.\n`);
@@ -135,9 +139,12 @@ async function main(): Promise<void> {
       const pages = flags.pages ?? config.scanPages;
       const limit = flags.limit ?? 5;
       const seen = new Map<string, { address: string; reserveUsd: number | null; createdAt: string | null }>();
+      let skippedMalformed = 0;
       for (let p = 1; p <= pages; p++) {
-        for (const pool of await client.trendingPools(p)) seen.set(pool.poolAddress, { address: pool.poolAddress, reserveUsd: pool.reserveUsd, createdAt: pool.poolCreatedAt });
-        for (const pool of await client.newPools(p)) seen.set(pool.poolAddress, { address: pool.poolAddress, reserveUsd: pool.reserveUsd, createdAt: pool.poolCreatedAt });
+        for (const list of [await client.trendingPools(p), await client.newPools(p)]) {
+          skippedMalformed += list.skipped;
+          for (const pool of list.pools) seen.set(pool.poolAddress, { address: pool.poolAddress, reserveUsd: pool.reserveUsd, createdAt: pool.poolCreatedAt });
+        }
       }
       const now = Date.now();
       let discovered = seen.size;
@@ -160,8 +167,8 @@ async function main(): Promise<void> {
           ingested.push({ address, candlesNew: r.candlesNew, candlesTotal: r.candlesTotal });
         } catch (e) { console.error(`scan: ingest failed for ${address}: ${(e as Error).message}`); }
       }
-      emit(flags, { timeframe: tf, discovered, filtered, candidates: candidates.length, ingested },
-        `Scan complete (${tf}): ${discovered} pools discovered, ${filtered} filtered out (liquidity/age unverifiable or below minimum), ${candidates.length} candidates, ${ingested.length} ingested (limit ${limit}).\n` +
+      emit(flags, { timeframe: tf, discovered, skippedMalformed, filtered, candidates: candidates.length, ingested },
+        `Scan complete (${tf}): ${discovered} pools discovered (${skippedMalformed} malformed skipped), ${filtered} filtered out (liquidity/age unverifiable or below minimum), ${candidates.length} candidates, ${ingested.length} ingested (limit ${limit}).\n` +
         ingested.map((i) => `  ${i.address}: +${i.candlesNew} new candles, ${i.candlesTotal} total`).join("\n"));
       break;
     }
@@ -231,7 +238,7 @@ async function main(): Promise<void> {
         results.length === 0
           ? `Nothing to evaluate (${tf}): no ${tf} signal has a fully elapsed evaluation window without a current-version outcome yet.`
           : `Evaluated ${results.length} ${tf} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + results.map((r) => `  signal #${r.signalId} · ${windowLabel(tf, r.windowPeriods)} → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
-            `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}`);
+            `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}\n${SELECTION_BIAS_NOTE}`);
       break;
     }
     case "replay": {
@@ -304,11 +311,28 @@ async function main(): Promise<void> {
       const stats = dbStats(db);
       const byTimeframe = dbStatsByTimeframe(db);
       const latest = listSignals(db, 5, flags.timeframe);
-      emit(flags, { db: dbPathLabel(config), stats, byTimeframe, latestSignals: latest.map((s) => ({ id: s.id, type: s.signal_type, timeframe: s.timeframe, detectedAt: s.detected_at })) },
+      const population = populationStats(db, config, Math.floor(Date.now() / 1000));
+      const shownTfs = flags.timeframe ? [flags.timeframe] : (["day", "hour"] as Timeframe[]);
+      emit(flags, { db: dbPathLabel(config), stats, byTimeframe, population, selectionBias: SELECTION_BIAS_NOTE, latestSignals: latest.map((s) => ({ id: s.id, type: s.signal_type, timeframe: s.timeframe, detectedAt: s.detected_at })) },
         `Market Atlas status — DB: ${dbPathLabel(config)}\n` +
         Object.entries(stats).map(([k, v]) => `  ${k}: ${v}`).join("\n") +
         `\nBy timeframe:\n  candles: day=${byTimeframe.candles.day}, hour=${byTimeframe.candles.hour}\n  signals: day=${byTimeframe.signals.day}, hour=${byTimeframe.signals.hour}` +
+        `\nSurvival (raw vs episodes vs null baseline):\n` +
+        shownTfs.flatMap((tf) => formatPopulationStats(population[tf])).map((l) => `  ${l}`).join("\n") +
+        `\n${SELECTION_BIAS_NOTE}` +
         `\nLatest signals${flags.timeframe ? ` (${flags.timeframe})` : ""}:\n${latest.length ? latest.map((s) => `  #${s.id} ${s.signal_type} [${s.timeframe}] ${dateStr(s.detected_at, s.timeframe)}`).join("\n") : "  (none)"}`);
+      break;
+    }
+    case "honesty": {
+      const report = honestyReport(db, config, Math.floor(Date.now() / 1000));
+      emit(flags, report, formatHonestyReport(report));
+      break;
+    }
+    case "backup": {
+      const destDir = positional[0] ?? resolve(dirname(dbPathLabel(config)), "backups");
+      const result = backupDatabase(db, destDir);
+      emit(flags, result,
+        `Backup written: ${result.path} (${result.sizeBytes} bytes, integrity_check: ${result.integrity})`);
       break;
     }
     case "export": {

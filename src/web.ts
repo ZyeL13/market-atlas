@@ -9,6 +9,7 @@ import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
+import { populationStats, SELECTION_BIAS_NOTE } from "./stats.js";
 import { LLM_MODEL_FALLBACK } from "./llm.js";
 
 /**
@@ -27,7 +28,7 @@ function json(res: ServerResponse, status: number, obj: unknown): void {
   res.end(body);
 }
 
-function overview(db: DatabaseSync) {
+function overview(db: DatabaseSync, config: AtlasConfig) {
   const stats = dbStats(db);
   const allOutcomes = db.prepare("SELECT outcome_label FROM outcomes").all() as unknown as { outcome_label: string }[];
   const survival = patternStats(allOutcomes.map((o) => o.outcome_label as OutcomeLabel));
@@ -41,7 +42,7 @@ function overview(db: DatabaseSync) {
       observedValue: s.observed_value, baselineValue: s.baseline_value, priceChangePct: s.price_change_pct,
     };
   });
-  return { ...stats, byTimeframe: dbStatsByTimeframe(db), survival, recentSignals: recent };
+  return { ...stats, byTimeframe: dbStatsByTimeframe(db), survival, population: populationStats(db, config, Math.floor(Date.now() / 1000)), selectionBias: SELECTION_BIAS_NOTE, recentSignals: recent };
 }
 
 function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
@@ -74,7 +75,7 @@ export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server
         res.end(indexHtml);
         return;
       }
-      if (url.pathname === "/api/overview") { json(res, 200, overview(db)); return; }
+      if (url.pathname === "/api/overview") { json(res, 200, overview(db, config)); return; }
       if (url.pathname === "/api/status") {
         json(res, 200, { stats: dbStats(db), byTimeframe: dbStatsByTimeframe(db), engineVersion: config.engineVersion, evaluationVersion: config.evaluationVersion, network: config.network });
         return;
