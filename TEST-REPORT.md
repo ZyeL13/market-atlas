@@ -1,3 +1,15 @@
+# Test Report — Market Atlas comprehensive fix (v1.5.0)
+
+Date: 2026-12-23. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js`.
+
+## Result: 107 tests, 107 pass, 0 fail
+
+96 pre-existing tests stay green (assertions updated only for version stamps, schema v3, validator wording, and one rebuild test rewritten synthetic-exact because it depended on the local rotated `data/raw` — the shipped-raw rebuild figures in DEMO.md/API.md are the v1.4.0 audit's measurement, not re-measured under v1.5.0) plus 11 new tests in `tests/upgrade-v15.test.ts`: partial→final convergence + in-progress never fires; partial-frozen never evidence; gapped-history baseline; retraction + corrupt-row isolation + evidence-change invalidation; null-liquidity/off-grid/null-pool/same-rules lift; replay drift; LLM validator matrix (auditor siblings + own variants flag, controls pass); config/CLI/provider matrices; symbol sanitize + oversized fallback; web headers/generic 404/future-schema/read-only-no-create; load-fixture symlink refusal.
+
+Self-audit probes (2026-12-23): Gecko slow-body aborted at timeout, LLM slow-body aborted, URL-injection pool address encoded, unknown CLI command creates no DB. Live repair verified on the real DB (see CHANGELOG 1.5.0). Unverified: fresh-clone demo from the shipped tree under v1.5.0; CLI `--llm` end-to-end with a real key; web dashboard visual check (API tests only).
+
+---
+
 # Test Report — Market Atlas hourly support (v1.3.0)
 
 Date: 2026-12-12. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js` (Node built-in test runner, no test framework dependency).
@@ -56,7 +68,7 @@ Date: 2026-12-10. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.t
 | `tests/gecko-client.test.ts` (new, F1) | 6 | 2xx response persisted to `raw_responses` + `data/raw`; **404 error body NOT persisted**; **oversized Content-Length rejected before reading**; **chunked oversized body aborts cleanly past the 10 MB cap, nothing persisted**; **normalizeOhlcv caps at 1000 rows, most recent kept**; **retention prunes `data/raw` to 200 files and `raw_responses` to 1000 rows** |
 | `tests/scripts.test.ts` (new, M7 + M-DEMO) | 6 | **load-fixture refuses without ATLAS_DB; loads into a fixture path; refuses a non-empty non-fixture DB (live DB untouched); allows an empty/new non-fixture path**; **rebuild-db-from-raw reproduces the live DB from shipped `data/raw` (8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, signal #1 2026-10-24, all SURVIVED); second run without --force refuses, with --force is idempotent; rebuild refuses without ATLAS_DB** |
 
-Correction to the v1.1.0 report: it said "38 tests". The runner counts **37** test cases in the v1.1.0 tree (10 engine + 6 features + 9 llm + 3 replay + 4 web + 5 db-gecko). v1.2.0 adds 41 new tests (9 config + 3 db + 4 evaluate + 6 gecko-client + 6 scripts + 4 engine + 4 features + 3 llm + 1 replay + 1 web), for 78 total.
+Test-count history (corrected in v1.5.0 after the v1.4.0 audit executed the base suite): v1.1.0 had **38** tests; v1.2.0 added 40, for 78 total. An intermediate doc revision claimed 37/+41 — that was wrong.
 
 ## Audit-fix verification (v1.2.0, 2026-12-10)
 

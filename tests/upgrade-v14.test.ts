@@ -40,7 +40,7 @@ test("L2: evaluate covers ALL signals — the oldest of >500 gets outcomes", () 
       const id = insertSignal(db, {
         pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: "day",
         detected_at: FIXTURE_START_TS + i * DAY, baseline_value: 1000, observed_value: 5000,
-        price_change_pct: 1, evidence_json: JSON.stringify({ feature: { volume: 5000 } }),
+        price_change_pct: 1, evidence_json: JSON.stringify({ feature: { volume: 5000, volumeBaseline: 1000, volumeAccel: 5, priceChangePct: 1, volatilityPct: 2, vlr: null, vlrAccel: null, completeness: 1, baselineCount: 14 }, liquidityNote: "", interpretation: "" }),
         engine_version: DEFAULT_CONFIG.engineVersion, created_at: utcNow(),
       });
       if (i === 0) oldestId = id;
@@ -139,7 +139,7 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     insertSignal(db, {
       pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: "day",
       detected_at: FIXTURE_START_TS + 30 * DAY, baseline_value: 1000, observed_value: 5000,
-      price_change_pct: 1, evidence_json: JSON.stringify({ feature: { volume: 5000, vlr: null } }),
+      price_change_pct: 1, evidence_json: JSON.stringify({ feature: { volume: 5000, volumeBaseline: 1000, volumeAccel: 5, priceChangePct: 1, volatilityPct: 2, vlr: null, vlrAccel: null, completeness: 1, baselineCount: 14 }, liquidityNote: "", interpretation: "" }),
       engine_version: DEFAULT_CONFIG.engineVersion, created_at: utcNow(),
     });
     const now = FIXTURE_START_TS + 60 * DAY;
@@ -168,7 +168,7 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     assert.equal(honesty.signalsWithoutOutcomes.day, 0);
     assert.equal(honesty.missingElapsedWindows.day, 0);
     const text = formatHonestyReport(honesty);
-    for (const needle of ["VLR coverage: 0/1", "null baseline", "Selection bias", "CONDITIONAL survival", "Known limits", "No historical liquidity"]) {
+    for (const needle of ["VLR-acceleration coverage: 0/1", "null baseline", "Selection bias", "CONDITIONAL survival", "Known limits", "No historical liquidity"]) {
       assert.ok(text.includes(needle), `honesty text missing: ${needle}`);
     }
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }

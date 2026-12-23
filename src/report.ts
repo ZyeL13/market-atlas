@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, windowLabel } from "./timeframe.js";
-import { getOutcomes, getPoolById, getSignalById } from "./db.js";
+import { getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
 import { patternStats } from "./engine.js";
 import { replaySignal } from "./replay.js";
 import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
@@ -15,9 +15,11 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   const signal = getSignalById(db, signalId);
   if (!signal) throw new Error(`signal not found: ${signalId}`);
   const pool = getPoolById(db, signal.pool_id);
-  const evidence = JSON.parse(signal.evidence_json) as unknown as {
-    feature: { volume: number; volumeBaseline: number | null; volumeAccel: number | null; priceChangePct: number | null; volatilityPct: number | null; vlr: number | null; vlrAccel: number | null; completeness: number; baselineCount: number };
-    liquidityNote: string; interpretation: string;
+  const evidence = parseEvidence(signal.evidence_json, signalId);
+  const thr = evidence.thresholds ?? {
+    volumeAccelMultiplier: config.volumeAccelMultiplier, vlrMultiplier: config.vlrMultiplier,
+    priceChangeCapPct: config.priceChangeCapPct, minCompleteness: config.minCompleteness,
+    minBaselineCandles: timeframeParams(config, parseTimeframe(signal.timeframe)).baselinePeriods,
   };
   const replay = replaySignal(db, signalId, config);
   const outcomes = getOutcomes(db, signalId);
@@ -46,12 +48,12 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("");
   lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} volume: $${f.volume.toFixed(2)}`);
   lines.push(`- ${baselineLabel} rolling volume baseline (prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)`);
-  lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold: ${config.volumeAccelMultiplier}x)`);
-  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold: |change| < ${config.priceChangeCapPct}%)`);
+  lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold at detection: ${thr.volumeAccelMultiplier}x)`);
+  lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold at detection: |change| < ${thr.priceChangeCapPct}%)`);
   lines.push(`- Volatility (high-low)/open: ${fmt(f.volatilityPct)}%`);
   lines.push(`- VLR (volume/liquidity): ${fmt(f.vlr, 4)}${f.vlr === null ? " — no liquidity snapshot existed at or before the event" : ""}`);
-  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold: ${config.vlrMultiplier}x, only when liquidity data exists)`);
-  lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold: ${(config.minCompleteness * 100).toFixed(0)}%)`);
+  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold at detection: ${thr.vlrMultiplier}x, only when liquidity data exists)`);
+  lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold at detection: ${(thr.minCompleteness * 100).toFixed(0)}%)`);
   lines.push(`- ${evidence.liquidityNote}`);
   lines.push("");
   lines.push("## 3. Historical Comparisons");
@@ -68,21 +70,18 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("## 4. What Happened After Similar Events");
   lines.push("");
   if (outcomes.length === 0) {
-    lines.push(`This signal has not been evaluated yet — run \`atlas evaluate\` once its ${params.evaluationWindowsPeriods.map((w) => windowLabel(tf, w)).join(" and ")} windows have elapsed.`);
+    lines.push(`This signal has not been evaluated yet — run \`atlas evaluate\` (both timeframes) once its ${params.evaluationWindowsPeriods.map((w) => windowLabel(tf, w)).join(" and ")} windows have elapsed.`);
   } else {
     for (const o of outcomes) {
-      const m = JSON.parse(o.observed_metrics_json) as unknown as { reason: string; meanVolumeUsd: number | null; completeness: number };
-      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}** — ${m.reason}`);
+      let reason = "(stored outcome metrics corrupt — re-run atlas evaluate)";
+      try { const m = JSON.parse(o.observed_metrics_json) as { reason?: unknown }; if (typeof m.reason === "string") reason = m.reason; } catch { /* keep corrupt note */ }
+      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}** — ${reason}`);
     }
     lines.push("");
-    lines.push(`Pattern statistics for this signal's own outcomes: ${stats.totalSamples} evaluated window(s), ${stats.survived} SURVIVED, ${stats.deadEnd} DEAD_END, ${stats.inconclusive} INCONCLUSIVE. ` +
-      (stats.survivalRate === null
-        ? "No conclusive outcomes yet, so no survival rate can be stated."
-        : `Survival rate (conclusive outcomes only): ${(stats.survivalRate * 100).toFixed(1)}% (Wilson 95% CI ${stats.wilson95 ? `${(stats.wilson95.lower * 100).toFixed(1)}%–${(stats.wilson95.upper * 100).toFixed(1)}%` : "n/a"}; n=${stats.conclusive}). ` +
-        (stats.conclusive < 10 ? "Sample size is small — do not treat this rate as reliable." : "")));
+    lines.push("Each window above is one observation of THIS signal; windows are not pooled into a survival rate (that would mix horizons). Population rates below are the defensible aggregate.");
   }
   lines.push("");
-  lines.push(`Population context (${tf}, all stored signals — raw vs episodes vs null baseline under the same survival rules):`);
+  lines.push(`Population context (${tf}, all stored signals — raw vs episodes vs null baseline, both recomputed under current config rules):`);
   for (const l of formatPopulationStats(timeframePopulationStats(db, config, tf, Math.floor(Date.now() / 1000)))) lines.push(`- ${l}`);
   lines.push("");
   lines.push("## 5. Evidence Supporting the Finding");

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
-import { getCandles, getPoolById, getSignalById, getOutcomes, snapshotAtOrBefore } from "./db.js";
+import { getCandles, getPoolById, getSignalById, getOutcomes, parseEvidence, snapshotAtOrBefore } from "./db.js";
 import { computeFeatures } from "./features.js";
 import { detectSignals, matchPatterns, type MatchCandidate } from "./engine.js";
 
@@ -21,6 +21,8 @@ export interface ReplayResult {
   detectedAtIso: string;
   cutoffIso: string;
   reproduced: boolean;
+  reproducedUnderCurrentConfig: boolean;
+  configDrift: string[];
   featureAtDetection: ReturnType<typeof computeFeatures>[number] | null;
   thresholds: Record<string, number>;
   matchesAtDetectionTime: ReturnType<typeof matchPatterns>;
@@ -46,9 +48,39 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   const features = computeFeatures(candles, allSnapshots, params.baselinePeriods, params.periodSeconds);
   const featureAtDetection = features.find((f) => f.timestamp === cutoff) ?? null;
 
-  // Re-run detection on cutoff data: does the same signal re-appear?
-  const redetected = detectSignals(pool.pool_address, candles, allSnapshots, config, tf);
+  // Judge reproduction under the thresholds STORED in the evidence (what
+  // actually fired), and separately under current config. Drift between
+  // them is reported as drift, never as non-reproduction.
+  const evidence = parseEvidence(signal.evidence_json, signalId);
+  const stored = evidence.thresholds;
+  const storedConfig: AtlasConfig = stored ? {
+    ...config,
+    volumeAccelMultiplier: stored.volumeAccelMultiplier,
+    vlrMultiplier: stored.vlrMultiplier,
+    priceChangeCapPct: stored.priceChangeCapPct,
+    minCompleteness: stored.minCompleteness,
+    timeframes: { ...config.timeframes, [tf]: { ...config.timeframes[tf], baselinePeriods: stored.minBaselineCandles } },
+  } : config;
+  const configDrift: string[] = [];
+  if (stored) {
+    const pairs: [string, number, number][] = [
+      ["volumeAccelMultiplier", stored.volumeAccelMultiplier, config.volumeAccelMultiplier],
+      ["vlrMultiplier", stored.vlrMultiplier, config.vlrMultiplier],
+      ["priceChangeCapPct", stored.priceChangeCapPct, config.priceChangeCapPct],
+      ["minCompleteness", stored.minCompleteness, config.minCompleteness],
+      ["baselinePeriods", stored.minBaselineCandles, params.baselinePeriods],
+    ];
+    for (const [k, a, b] of pairs) if (a !== b) configDrift.push(`${k}: stored ${a} vs current config ${b}`);
+  }
+  const storedParams = timeframeParams(storedConfig, tf);
+  const featuresStored = computeFeatures(candles, allSnapshots, storedParams.baselinePeriods, storedParams.periodSeconds);
+  const featureStored = featuresStored.find((f) => f.timestamp === cutoff) ?? null;
+  // Detection at detection time could only use the then-current period as
+  // complete at period end; replay allows the event candle itself.
+  const redetected = detectSignals(pool.pool_address, candles, allSnapshots, storedConfig, tf, cutoff + params.periodSeconds);
   const reproduced = redetected.some((s) => s.detectedAt === cutoff);
+  const redetectedCurrent = detectSignals(pool.pool_address, candles, allSnapshots, config, tf, cutoff + params.periodSeconds);
+  const reproducedUnderCurrentConfig = redetectedCurrent.some((s) => s.detectedAt === cutoff);
 
   // Historical matches available at detection time: other signals strictly
   // before the cutoff, from any pool, with features computed at THEIR time.
@@ -62,7 +94,7 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
     // signal detected within one baseline window of the target overlaps its
     // window and must not be a replay match (M4). Kept identical to
     // matches.ts on purpose (baselinePeriods * periodSeconds for this tf).
-    if (other.pool_id === pool.id && Math.abs(other.detected_at - cutoff) < overlapSeconds) continue;
+    if (other.pool_id === pool.id && Math.abs(other.detected_at - cutoff) <= overlapSeconds) continue;
     const oc = getCandles(db, other.pool_id, tf, other.detected_at);
     const os = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
       .all(other.pool_id, other.detected_at) as unknown as import("./db.js").SnapshotRow[];
@@ -84,8 +116,9 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   }
   const matches = featureAtDetection ? matchPatterns(featureAtDetection, candidates) : [];
   if (matches.some((m) => m.outcome7d === null || m.outcome14d === null)) {
-    notes.push("Some matches show a null outcome: their evaluation window had not fully elapsed by the detection-time cutoff, so the outcome was not yet knowable then.");
+    notes.push("Some matches show a null outcome: either their evaluation window had not fully elapsed by the detection-time cutoff (not yet knowable then), or it had elapsed but evaluation had not been run/stored.");
   }
+  if (configDrift.length) notes.push(`Config drift since detection (${configDrift.join("; ")}). Reproduction above is judged under the stored thresholds; under current config it ${reproducedUnderCurrentConfig ? "also reproduces" : "would NOT fire"}.`);
   if (!reproduced) notes.push("WARNING: the signal did NOT reproduce from cutoff data — investigate data or engine-version drift before trusting this replay.");
   if (featureAtDetection?.vlr === null) notes.push("VLR was null at detection time: no liquidity snapshot existed at or before the event. See docs/METHODOLOGY.md — historical liquidity is not reconstructable from OHLCV.");
 
@@ -93,12 +126,13 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   return {
     signalId, signalType: signal.signal_type, timeframe: tf, poolAddress: pool.pool_address,
     detectedAt: cutoff, detectedAtIso: new Date(cutoff * 1000).toISOString(), cutoffIso: new Date(cutoff * 1000).toISOString(),
-    reproduced, featureAtDetection,
+    reproduced, reproducedUnderCurrentConfig, configDrift,
+    featureAtDetection: featureStored ?? featureAtDetection,
     thresholds: {
-      volumeAccelMultiplier: config.volumeAccelMultiplier, vlrMultiplier: config.vlrMultiplier,
-      priceChangeCapPct: config.priceChangeCapPct, minCompleteness: config.minCompleteness,
-      baselineDays: params.baselinePeriods,
-      baselinePeriods: params.baselinePeriods,
+      volumeAccelMultiplier: storedConfig.volumeAccelMultiplier, vlrMultiplier: storedConfig.vlrMultiplier,
+      priceChangeCapPct: storedConfig.priceChangeCapPct, minCompleteness: storedConfig.minCompleteness,
+      baselineDays: storedParams.baselinePeriods,
+      baselinePeriods: storedParams.baselinePeriods,
     },
     matchesAtDetectionTime: matches, outcomes, engineVersion: signal.engine_version, notes,
   };

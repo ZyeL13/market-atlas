@@ -30,7 +30,7 @@ export function buildCandidates(
   ).all(excludeSignalId, tf) as unknown as (import("./db.js").SignalRow & { pool_address: string })[];
   const out: MatchCandidate[] = [];
   for (const r of rows) {
-    if (r.pool_id === excludePoolId && Math.abs(r.detected_at - excludeDetectedAt) < overlapSeconds) continue; // overlapping window
+    if (r.pool_id === excludePoolId && Math.abs(r.detected_at - excludeDetectedAt) <= overlapSeconds) continue; // exactly one baseline apart still shares baseline candles // overlapping window
     const candles = getCandles(db, r.pool_id, tf, r.detected_at);
     const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp <= ? ORDER BY timestamp ASC")
       .all(r.pool_id, r.detected_at) as unknown as SnapshotRow[];

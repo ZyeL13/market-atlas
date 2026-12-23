@@ -1,5 +1,5 @@
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { windowLabel, type Timeframe } from "./timeframe.js";
+import { isFinalPeriod, windowLabel, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 import type { CandleRow } from "./db.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
 
@@ -26,6 +26,14 @@ export interface SignalEvidence {
   interpretation: string;
 }
 
+/** Final AND observed after period end: a candle fetched mid-period and
+ * never revised is partial forever, even after its period ends. */
+export function isFinalObserved(c: CandleRow, timeframe: Timeframe, nowTs: number): boolean {
+  if (!isFinalPeriod(c.timestamp, timeframe, nowTs)) return false;
+  const ing = Date.parse(c.ingested_at) / 1000;
+  return Number.isFinite(ing) && ing >= c.timestamp + PERIOD_SECONDS[timeframe];
+}
+
 export interface DetectedSignal {
   timeframe: Timeframe;
   detectedAt: number;
@@ -49,9 +57,13 @@ export function detectSignals(
   snapshots: import("./db.js").SnapshotRow[],
   config: AtlasConfig,
   timeframe: Timeframe = "day",
+  nowTs: number = Math.floor(Date.now() / 1000),
 ): DetectedSignal[] {
   const params = timeframeParams(config, timeframe);
-  const features = computeFeatures(candles, snapshots, params.baselinePeriods, params.periodSeconds);
+  // Only FINAL periods are evidence: an in-progress candle's partial volume
+  // must never fire (or suppress) a signal as if the period had completed.
+  const finalCandles = candles.filter((c) => isFinalObserved(c, timeframe, nowTs));
+  const features = computeFeatures(finalCandles, snapshots, params.baselinePeriods, params.periodSeconds);
   const out: DetectedSignal[] = [];
   for (const f of features) {
     if (f.baselineCount < params.baselinePeriods) continue; // insufficient history: explicit skip
@@ -126,11 +138,13 @@ export interface PatternMatch {
 }
 
 function featureVector(f: DayFeatures): Record<string, number | null> {
+  const fin = (v: number | null): number | null => (v !== null && Number.isFinite(v) ? v : null);
+  const log = (v: number | null): number | null => { const x = fin(v); return x === null || x <= 0 ? null : Math.log10(Math.max(x, 1e-6)); };
   return {
-    volumeAccel: f.volumeAccel === null ? null : Math.log10(Math.max(f.volumeAccel, 1e-6)),
-    priceChangePct: f.priceChangePct,
-    volatilityPct: f.volatilityPct,
-    vlrAccel: f.vlrAccel === null ? null : Math.log10(Math.max(f.vlrAccel, 1e-6)),
+    volumeAccel: log(f.volumeAccel),
+    priceChangePct: fin(f.priceChangePct),
+    volatilityPct: fin(f.volatilityPct),
+    vlrAccel: log(f.vlrAccel),
   };
 }
 
@@ -203,7 +217,8 @@ export function matchPatterns(
         `Similarity = 1/(1+distance) = ${similarity.toFixed(3)}.`,
     });
   }
-  scored.sort((a, b) => b.similarity - a.similarity);
+  // Deterministic total order: similarity, then pool, then date (ties never input-dependent).
+  scored.sort((a, b) => b.similarity - a.similarity || a.poolAddress.localeCompare(b.poolAddress) || a.eventDate.localeCompare(b.eventDate));
   return scored.slice(0, maxResults);
 }
 
@@ -260,13 +275,28 @@ export function evaluateOutcome(
   const per = timeframe === "day" ? "daily" : "hourly";
   const eventPer = timeframe === "day" ? "event-day" : "event-hour";
   const expected = windowPeriods;
-  const observed = candlesAfter.length;
-  const completeness = expected > 0 ? observed / expected : 0;
-  const meanVolume = observed > 0 ? candlesAfter.reduce((a, c) => a + c.volume, 0) / observed : null;
+  // Distinct aligned calendar periods inside (event, event+window] only:
+  // duplicate/off-grid/out-of-window rows cannot inflate completeness.
+  const periodSeconds = PERIOD_SECONDS[timeframe];
+  const byPeriod = new Map<number, CandleRow>();
+  for (const c of candlesAfter) {
+    if (c.timestamp <= eventTimestamp || c.timestamp > eventTimestamp + windowPeriods * periodSeconds) continue;
+    if (c.timestamp % periodSeconds !== 0 || !Number.isFinite(c.volume) || c.volume < 0) continue;
+    const ing = Date.parse(c.ingested_at) / 1000;
+    if (!Number.isFinite(ing) || ing < c.timestamp + periodSeconds) continue; // partial-frozen, not final evidence
+    byPeriod.set(c.timestamp, c);
+  }
+  const windowCandles = [...byPeriod.values()];
+  const observed = windowCandles.length;
+  const completeness = expected > 0 ? Math.min(1, observed / expected) : 0;
+  const meanVolume = observed > 0 ? windowCandles.reduce((a, c) => a + c.volume, 0) / observed : null;
   const relativeThreshold = eventVolume > 0 ? (eventVolume * config.survivalRelativeVolumePct) / 100 : null;
-  const latestLiquidity = snapshotsAfter.length > 0
-    ? snapshotsAfter[snapshotsAfter.length - 1].liquidity_usd
-    : null;
+  // Latest OBSERVED liquidity: null-liquidity snapshots are not observations.
+  const liqObs = snapshotsAfter
+    .filter((s) => s.timestamp > eventTimestamp && s.timestamp <= eventTimestamp + windowPeriods * periodSeconds)
+    .filter((s) => s.liquidity_usd !== null && Number.isFinite(s.liquidity_usd) && (s.liquidity_usd as number) >= 0)
+    .sort((a, b) => a.timestamp - b.timestamp);
+  const latestLiquidity = liqObs.length > 0 ? liqObs[liqObs.length - 1].liquidity_usd : null;
   let label: OutcomeLabel;
   let reason: string;
   if (completeness < config.minCompleteness) {
@@ -286,9 +316,9 @@ export function evaluateOutcome(
     const relNote = relativeThreshold !== null
       ? ` and ${config.survivalRelativeVolumePct}% of the ${eventPer} volume ($${relativeThreshold.toFixed(2)})`
       : "";
-    reason = snapshotsAfter.length === 0
+    reason = latestLiquidity === null
       ? `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote}; no liquidity observations exist in the window, so survival is judged on activity only.`
-      : `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote} and latest liquidity $${latestLiquidity?.toFixed(2)} stayed above $${config.survivalMinLiquidityUsd}.`;
+      : `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote} and latest observed liquidity $${latestLiquidity.toFixed(2)} stayed at or above $${config.survivalMinLiquidityUsd}.`;
   }
   return {
     label,
@@ -296,7 +326,7 @@ export function evaluateOutcome(
       timeframe, windowPeriods, windowDays, candlesExpected: expected, candlesObserved: observed, completeness,
       meanVolumeUsd: meanVolume, eventVolumeUsd: eventVolume,
       relativeVolumeThresholdUsd: relativeThreshold,
-      latestLiquidityUsd: latestLiquidity, liquidityObservations: snapshotsAfter.length, reason,
+      latestLiquidityUsd: latestLiquidity, liquidityObservations: liqObs.length, reason,
     },
   };
 }
@@ -320,7 +350,7 @@ export interface PatternStats {
 export const WILSON_Z = 1.96;
 
 export function wilsonInterval(successes: number, n: number, z = WILSON_Z): { lower: number; upper: number } | null {
-  if (n <= 0) return null;
+  if (!Number.isFinite(successes) || !Number.isFinite(n) || n <= 0 || successes < 0 || successes > n) return null;
   const p = successes / n;
   const denom = 1 + (z * z) / n;
   const centre = p + (z * z) / (2 * n);
@@ -331,7 +361,8 @@ export function wilsonInterval(successes: number, n: number, z = WILSON_Z): { lo
   };
 }
 
-export function patternStats(outcomes: OutcomeLabel[]): PatternStats {
+export function patternStats(outcomesIn: OutcomeLabel[]): PatternStats {
+  const outcomes = outcomesIn.filter((o) => o === "SURVIVED" || o === "DEAD_END" || o === "INCONCLUSIVE");
   const survived = outcomes.filter((o) => o === "SURVIVED").length;
   const deadEnd = outcomes.filter((o) => o === "DEAD_END").length;
   const inconclusive = outcomes.filter((o) => o === "INCONCLUSIVE").length;

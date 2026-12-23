@@ -51,7 +51,7 @@ test("evaluate: an outcome stored under the CURRENT version is left untouched (L
   const { dir, db, id, eventTs } = setupFixture();
   try {
     // Deliberately wrong label, but stamped with the current evaluation version.
-    upsertOutcome(db, { signal_id: id, evaluation_window_days: 7, evaluated_at: utcNow(), outcome_label: "DEAD_END", observed_metrics_json: JSON.stringify({ reason: "hand-written" }), evaluation_version: DEFAULT_CONFIG.evaluationVersion });
+    upsertOutcome(db, { signal_id: id, evaluation_window_days: 7, evaluated_at: utcNow(), outcome_label: "DEAD_END", observed_metrics_json: JSON.stringify({ reason: "hand-written", eventVolumeUsd: 5000 }), evaluation_version: DEFAULT_CONFIG.evaluationVersion });
     const results = evaluatePendingOutcomes(db, DEFAULT_CONFIG, eventTs + 8 * DAY);
     assert.equal(results.length, 0, "current-version outcomes must not be recomputed");
     assert.equal(getOutcomes(db, id)[0].outcome_label, "DEAD_END");

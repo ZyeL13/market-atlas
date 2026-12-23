@@ -1,42 +1,53 @@
 #!/usr/bin/env node
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { loadConfig, timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, windowLabel, type Timeframe } from "./timeframe.js";
 import {
   openDb, upsertPool, getPoolByAddress, getPoolById, insertCandles, getCandles,
   insertSnapshot, insertSignal, getSignalById, listSignals, upsertOutcome, getOutcomes,
-  dbStats, dbStatsByTimeframe, SCHEMA_VERSION, utcNow, type CandleRow, type SnapshotRow,
+  dbStats, dbStatsByTimeframe, SCHEMA_VERSION, utcNow, parseEvidence, recordExcavation,
+  retractStaleSignals, type CandleRow, type SnapshotRow,
 } from "./db.js";
 import { GeckoTerminalClient, splitPoolName } from "./gecko.js";
-import { detectSignals, matchPatterns, evaluateOutcome, patternStats } from "./engine.js";
+import { detectSignals, isFinalObserved, matchPatterns, evaluateOutcome, patternStats } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 import { generateFieldReport, resolveLlmProvider } from "./llm.js";
-import { evaluatePendingOutcomes } from "./evaluate.js";
+import { evaluatePendingOutcomesDetailed } from "./evaluate.js";
+import { isFinalPeriod } from "./timeframe.js";
 import { serveAtlas } from "./web.js";
 import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, SELECTION_BIAS_NOTE } from "./stats.js";
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.4.0 (episode/null-baseline stats, backup, honesty; engine 1.3.0, eval 1.2.0)";
+const VERSION = "market-atlas 1.5.0 (candle finalization, evidence integrity, honest stats; engine 1.4.0, eval 1.3.0)";
 
-interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; }
+interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; }
 
 function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
   const positional: string[] = [];
-  const flags: Flags = { json: false, replay: false, llm: false };
+  const flags: Flags = { json: false, replay: false, llm: false, force: false, allowRemote: false, all: false };
+  const intFlag = (name: string, v: string | undefined, lo: number, hi: number): number => {
+    if (v === undefined) throw new Error(`${name} requires a value`);
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`${name} must be an integer in [${lo}, ${hi}], got ${JSON.stringify(v)}`);
+    return n;
+  };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") flags.json = true;
     else if (a === "--replay") flags.replay = true;
     else if (a === "--llm") flags.llm = true;
-    else if (a === "--out" && args[i + 1]) flags.out = args[++i];
-    else if (a === "--limit" && args[i + 1]) flags.limit = Number(args[++i]);
-    else if (a === "--pages" && args[i + 1]) flags.pages = Number(args[++i]);
-    else if (a === "--port" && args[i + 1]) flags.port = Number(args[++i]);
-    else if (a === "--host" && args[i + 1]) flags.host = args[++i];
+    else if (a === "--force") flags.force = true;
+    else if (a === "--allow-remote") flags.allowRemote = true;
+    else if (a === "--all") flags.all = true;
+    else if (a === "--out") { if (!args[i + 1]) throw new Error("--out requires a file path"); flags.out = args[++i]; }
+    else if (a === "--limit") flags.limit = intFlag("--limit", args[++i], 1, 1000);
+    else if (a === "--pages") flags.pages = intFlag("--pages", args[++i], 1, 20);
+    else if (a === "--port") flags.port = intFlag("--port", args[++i], 1, 65535);
+    else if (a === "--host") { if (!args[i + 1]) throw new Error("--host requires a value"); flags.host = args[++i]; }
     else if (a === "--timeframe") {
       if (!args[i + 1]) throw new Error("--timeframe requires a value: day or hour");
       flags.timeframe = parseTimeframe(args[++i], "--timeframe value");
@@ -46,6 +57,13 @@ function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
     else positional.push(a);
   }
   return { positional, flags };
+}
+
+function writeOut(flags: Flags, content: string): void {
+  const path = resolve(flags.out as string);
+  if (existsSync(path) && !flags.force) fail(`--out file already exists (refusing to overwrite; pass --force): ${path}`);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content, { flag: flags.force ? "w" : "wx" });
 }
 
 function emit(flags: Flags, obj: unknown, human: string): void {
@@ -99,6 +117,28 @@ function buildCandidatesForCompare(db: DatabaseSync, config: AtlasConfig, exclud
   return buildCandidates(db, config, excludeSignalId, excludePoolId, excludeDetectedAt);
 }
 
+
+function excavatePool(db: ReturnType<typeof openDb>, config: ReturnType<typeof loadConfig>, pool: { id: number; pool_address: string }, tf: Timeframe) {
+  const params = timeframeParams(config, tf);
+  const candles = getCandles(db, pool.id, tf);
+  const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id) as unknown as SnapshotRow[];
+  const nowTs = Math.floor(Date.now() / 1000);
+  const finalCandles = candles.filter((c) => isFinalObserved(c, tf, nowTs));
+  if (finalCandles.length < params.minCandles) {
+    recordExcavation(db, pool.id, tf, finalCandles.length, 0);
+    return { candles: candles.length, finalCandles: finalCandles.length, minCandles: params.minCandles, detected: [] as ReturnType<typeof detectSignals>, ids: [] as number[], retracted: [] as number[], insufficient: true };
+  }
+  const detected = detectSignals(pool.pool_address, candles, snaps, config, tf, nowTs);
+  const retracted = retractStaleSignals(db, pool.id, tf, new Set(detected.map((d) => d.detectedAt)));
+  recordExcavation(db, pool.id, tf, finalCandles.length, detected.length);
+  const ids = detected.map((d) => insertSignal(db, {
+    pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: tf, detected_at: d.detectedAt,
+    baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
+    evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow(),
+  }));
+  return { candles: candles.length, finalCandles: finalCandles.length, minCandles: params.minCandles, detected, ids, retracted, insufficient: false };
+}
+
 async function main(): Promise<void> {
   const [, , cmd, ...rest] = process.argv;
   const config = loadConfig();
@@ -109,15 +149,16 @@ async function main(): Promise<void> {
       `  init                    Initialize database and migrations\n` +
       `  scan [--timeframe day|hour]  Discover trending + new pools and ingest candidates\n` +
       `  ingest <pool-address> [--timeframe day|hour]  Fetch historical OHLCV for one pool (default daily)\n` +
-      `  excavate <pool-address> [--timeframe day|hour]  Analyze a pool and detect historical signals\n` +
+      `  excavate <pool-address>|--all [--timeframe day|hour]  Analyze a pool and detect historical signals\n` +
       `  compare <signal-id>     Show historical pattern matches for a signal\n` +
-      `  evaluate [--timeframe day|hour]  Evaluate pending outcomes (daily 7d/14d, hourly 24h/72h; default daily)\n` +
+      `  evaluate [--timeframe day|hour]  Evaluate pending outcomes (default: BOTH timeframes)\n` +
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
       `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
       `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + raw/episode/null survival)\n` +
       `  honesty                 One-screen honesty readout: coverage, episodes, null baseline, selection bias, limits\n` +
       `  backup [dest-dir]       Consistent SQLite backup (VACUUM INTO + integrity check; default <db-dir>/backups)\n` +
+      `  repair [--timeframe day|hour]  Re-fetch OHLCV for pools with frozen partial candles, re-excavate + re-evaluate\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
       `  version                 Print version\n` +
       `\nLLM report: set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) to enable --llm. Without a key, --llm falls back to the deterministic report and says so.\n`);
@@ -125,7 +166,14 @@ async function main(): Promise<void> {
   }
   if (cmd === "version") { console.log(VERSION); return; }
 
-  const db = openDb(config);
+  const COMMANDS: Record<string, number> = {
+    init: 0, scan: 0, ingest: 1, excavate: 1, compare: 1, evaluate: 0, replay: 1,
+    report: 1, serve: 0, status: 0, honesty: 0, backup: 1, repair: 0, export: 1,
+  };
+  if (!(cmd in COMMANDS)) fail(`unknown command: ${cmd} (run 'atlas help')`);
+  if (positional.length > COMMANDS[cmd]) fail(`${cmd} takes at most ${COMMANDS[cmd]} argument(s), got: ${positional.join(" ")}`);
+  const READ_ONLY = new Set(["compare", "replay", "status", "honesty", "serve", "export"]);
+  const db = openDb(config, { readOnly: READ_ONLY.has(cmd) });
   const client = new GeckoTerminalClient(config, db);
 
   switch (cmd) {
@@ -182,33 +230,38 @@ async function main(): Promise<void> {
       break;
     }
     case "excavate": {
-      const address = positional[0];
-      if (!address) fail("excavate requires a pool address");
-      const pool = getPoolByAddress(db, config.network, address);
-      if (!pool) fail(`pool not in database: ${address} — run 'atlas ingest ${address}' first`);
       const tf = flags.timeframe ?? "day";
       const params = timeframeParams(config, tf);
-      const candles = getCandles(db, pool.id, tf);
-      const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id) as unknown as SnapshotRow[];
-      if (candles.length < params.minCandles) {
-        emit(flags, { poolAddress: address, timeframe: tf, candles: candles.length, minCandles: params.minCandles, signals: [] },
-          `Pool ${address} has only ${candles.length} ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.`);
+      if (flags.all) {
+        if (positional[0]) fail("excavate --all takes no pool address");
+        const pools = db.prepare("SELECT id, pool_address FROM pools ORDER BY id ASC").all() as unknown as { id: number; pool_address: string }[];
+        let signals = 0, insufficient = 0;
+        const retractedAll: number[] = [];
+        for (const pool of pools) {
+          const r = excavatePool(db, config, pool, tf);
+          signals += r.detected.length;
+          if (r.insufficient) insufficient++;
+          retractedAll.push(...r.retracted);
+        }
+        emit(flags, { timeframe: tf, pools: pools.length, insufficientPools: insufficient, signals, retractedSignalIds: retractedAll },
+          `Excavated ${pools.length} pools (${tf}): ${signals} signal(s), ${insufficient} insufficient-history, retracted ${retractedAll.length} stale.`);
         break;
       }
-      const detected = detectSignals(address, candles, snaps, config, tf);
-      const ids: number[] = [];
-      for (const d of detected) {
-        ids.push(insertSignal(db, {
-          pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: tf, detected_at: d.detectedAt,
-          baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
-          evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow(),
-        }));
+      const address = positional[0];
+      if (!address) fail("excavate requires a pool address (or --all)");
+      const pool = getPoolByAddress(db, config.network, address);
+      if (!pool) fail(`pool not in database: ${address} — run 'atlas ingest ${address}' first`);
+      const r = excavatePool(db, config, pool, tf);
+      if (r.insufficient) {
+        emit(flags, { poolAddress: address, timeframe: tf, candles: r.candles, finalCandles: r.finalCandles, minCandles: params.minCandles, signals: [] },
+          `Pool ${address} has only ${r.finalCandles} final ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.`);
+        break;
       }
-      const human = detected.length === 0
-        ? `No UNUSUAL_TURNOVER signals in ${address} (${candles.length} ${tf} candles). Volume never reached ${config.volumeAccelMultiplier}x its ${params.baselinePeriods}-${tf} baseline with |price change| < ${config.priceChangeCapPct}%.`
-        : detected.map((d, i) => `Signal #${ids[i]} · ${dateStr(d.detectedAt, tf)} · volume $${(d.observedValue ?? 0).toFixed(2)} vs baseline $${(d.baselineValue ?? 0).toFixed(2)} (${((d.observedValue ?? 0) / (d.baselineValue ?? 1)).toFixed(2)}x) · price change ${d.priceChangePct?.toFixed(2)}%`).join("\n");
-      emit(flags, { poolAddress: address, timeframe: tf, candles: candles.length, signals: detected.map((d, i) => ({ id: ids[i], timeframe: tf, detectedAt: d.detectedAt, date: dateStr(d.detectedAt, tf), volumeAccel: d.evidence.feature.volumeAccel, vlr: d.evidence.feature.vlr })) },
-        `${detected.length} ${tf} signal(s) in ${address}:\n${human}`);
+      const human = r.detected.length === 0
+        ? `No UNUSUAL_TURNOVER signals in ${address} (${r.finalCandles} final ${tf} candles). Volume never reached ${config.volumeAccelMultiplier}x its ${params.baselinePeriods}-${tf} baseline with |price change| < ${config.priceChangeCapPct}%.`
+        : r.detected.map((d, i) => `Signal #${r.ids[i]} · ${dateStr(d.detectedAt, tf)} · volume $${(d.observedValue ?? 0).toFixed(2)} vs baseline $${(d.baselineValue ?? 0).toFixed(2)} (${((d.observedValue ?? 0) / (d.baselineValue ?? 1)).toFixed(2)}x) · price change ${d.priceChangePct?.toFixed(2)}%`).join("\n");
+      emit(flags, { poolAddress: address, timeframe: tf, candles: r.candles, finalCandles: r.finalCandles, retractedSignalIds: r.retracted, signals: r.detected.map((d, i) => ({ id: r.ids[i], timeframe: tf, detectedAt: d.detectedAt, date: dateStr(d.detectedAt, tf), volumeAccel: d.evidence.feature.volumeAccel, vlr: d.evidence.feature.vlr })) },
+        `${r.detected.length} ${tf} signal(s) in ${address} (${r.finalCandles} final candles${r.retracted.length ? `; retracted stale signal(s): ${r.retracted.join(", ")}` : ""}):\n${human}`);
       break;
     }
     case "compare": {
@@ -219,7 +272,7 @@ async function main(): Promise<void> {
       if (flags.timeframe && flags.timeframe !== signal.timeframe)
         fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — compare uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
-      const evidence = JSON.parse(signal.evidence_json) as unknown as { feature: import("./features.js").DayFeatures };
+      const evidence = parseEvidence(signal.evidence_json, id) as unknown as { feature: import("./features.js").DayFeatures };
       const candidates = buildCandidatesForCompare(db, config, id, signal.pool_id, signal.detected_at);
       const matches = matchPatterns(evidence.feature, candidates);
       const human = matches.length === 0
@@ -229,16 +282,23 @@ async function main(): Promise<void> {
       break;
     }
     case "evaluate": {
-      const tf = flags.timeframe ?? "day";
+      const tfs: Timeframe[] = flags.timeframe ? [flags.timeframe] : ["day", "hour"];
       const now = Math.floor(Date.now() / 1000);
-      const results = evaluatePendingOutcomes(db, config, now, tf);
-      const reevaluated = results.filter((r) => r.reevaluated).length;
-      const stats = patternStats(results.map((r) => r.label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
-      emit(flags, { timeframe: tf, evaluated: results, reevaluated, stats },
-        results.length === 0
-          ? `Nothing to evaluate (${tf}): no ${tf} signal has a fully elapsed evaluation window without a current-version outcome yet.`
-          : `Evaluated ${results.length} ${tf} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + results.map((r) => `  signal #${r.signalId} · ${windowLabel(tf, r.windowPeriods)} → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
-            `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}\n${SELECTION_BIAS_NOTE}`);
+      const allResults: ReturnType<typeof evaluatePendingOutcomesDetailed>["results"] = [];
+      const allErrors: { signalId: number; error: string }[] = [];
+      for (const tf of tfs) {
+        const run = evaluatePendingOutcomesDetailed(db, config, now, tf);
+        allResults.push(...run.results);
+        allErrors.push(...run.errors);
+      }
+      const reevaluated = allResults.filter((r) => r.reevaluated).length;
+      const stats = patternStats(allResults.map((r) => r.label));
+      emit(flags, { timeframes: tfs, evaluated: allResults, reevaluated, errors: allErrors, stats },
+        (allResults.length === 0
+          ? `Nothing to evaluate (${tfs.join("+")}): no signal has a fully elapsed evaluation window without a current-version outcome yet.`
+          : `Evaluated ${allResults.length} outcome window(s)${reevaluated ? ` (${reevaluated} re-evaluated under ${config.evaluationVersion})` : ""}:\n` + allResults.map((r) => `  signal #${r.signalId} [${r.timeframe}] · ${windowLabel(r.timeframe, r.windowPeriods)} → ${r.label}${r.reevaluated ? " (re-evaluated)" : ""}`).join("\n") +
+            `\nSurvival (this run, conclusive only): ${stats.survivalRate === null ? "n/a" : `${(stats.survivalRate * 100).toFixed(1)}% (n=${stats.conclusive})`}\n${SELECTION_BIAS_NOTE}`) +
+        (allErrors.length ? `\nSkipped ${allErrors.length} corrupt signal(s): ${allErrors.map((e) => `#${e.signalId} (${e.error})`).join("; ")}` : ""));
       break;
     }
     case "replay": {
@@ -267,8 +327,7 @@ async function main(): Promise<void> {
         const provider = resolveLlmProvider(process.env);
         const gen = await generateFieldReport(db, id, config, provider);
         if (flags.out) {
-          mkdirSync(dirname(resolve(flags.out)), { recursive: true });
-          writeFileSync(resolve(flags.out), gen.markdown);
+          writeOut(flags, gen.markdown);
           emit(flags, { signalId: id, source: gen.source, model: gen.model, promptVersion: gen.promptVersion, out: flags.out },
             `Field Report for signal #${id} (${gen.source}, model ${gen.model}) written to ${flags.out}`);
         } else if (flags.json) {
@@ -280,9 +339,10 @@ async function main(): Promise<void> {
       }
       const md = buildFieldReport(db, id, config);
       if (flags.out) {
-        mkdirSync(dirname(resolve(flags.out)), { recursive: true });
-        writeFileSync(resolve(flags.out), md);
+        writeOut(flags, md);
         emit(flags, { signalId: id, out: flags.out }, `Field Report for signal #${id} written to ${flags.out}`);
+      } else if (flags.json) {
+        emit(flags, { signalId: id, source: "deterministic", markdown: md }, "");
       } else {
         console.log(md);
       }
@@ -297,7 +357,9 @@ async function main(): Promise<void> {
     case "serve": {
       const host = flags.host ?? "127.0.0.1";
       const port = flags.port ?? 3000;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`invalid --port: ${flags.port}`);
+      const loopback = ["127.0.0.1", "localhost", "::1"].includes(host);
+      if (!loopback && !flags.allowRemote) fail(`refusing to bind non-loopback host ${host} without --allow-remote (dashboard has no auth)`);
+      if (!loopback) console.error(`atlas: WARNING binding ${host} — dashboard is unauthenticated, anyone who can reach it can read stored data`);
       const server = await serveAtlas(db, config, host, port);
       console.log(`Market Atlas web dashboard at http://${host}:${port}/ (read-only, Ctrl+C to stop)`);
       await new Promise<void>((resolvePromise) => {
@@ -335,6 +397,54 @@ async function main(): Promise<void> {
         `Backup written: ${result.path} (${result.sizeBytes} bytes, integrity_check: ${result.integrity})`);
       break;
     }
+    case "repair": {
+      // Repair frozen partial candles: pools where a stored candle was first
+      // ingested before its period ended. Re-fetch OHLCV only (1 call per
+      // pool/timeframe, client spacing respected); upsert converges values.
+      // Then re-excavate every affected pool (retracting stale signals) and
+      // re-evaluate. Backup first is the operator's job — we say so.
+      const tfs: Timeframe[] = flags.timeframe ? [flags.timeframe] : ["day", "hour"];
+      const summary: Record<string, unknown> = {};
+      for (const tf of tfs) {
+        const period = tf === "day" ? 86400 : 3600;
+        const rows = db.prepare("SELECT pool_id, timestamp, ingested_at FROM candles WHERE timeframe = ?").all(tf) as unknown as { pool_id: number; timestamp: number; ingested_at: string }[];
+        const affected = new Map<number, number>();
+        for (const r of rows) {
+          const ing = Date.parse(r.ingested_at) / 1000;
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (Number.isFinite(ing) && ing < r.timestamp + period && r.timestamp + period <= nowSec) affected.set(r.pool_id, (affected.get(r.pool_id) ?? 0) + 1);
+        }
+        let repairedPools = 0, revisedCandles = 0, failed = 0;
+        const retractedAll: number[] = [];
+        for (const [poolId] of affected) {
+          const pool = getPoolById(db, poolId);
+          if (!pool) continue;
+          try {
+            const ohlcv = tf === "hour" ? await client.hourlyOhlcv(pool.pool_address, 1000) : await client.dailyOhlcv(pool.pool_address, 1000);
+            const before = new Map(getCandles(db, poolId, tf).map((c) => [c.timestamp, c.volume]));
+            insertCandles(db, ohlcv.map((c) => ({
+              pool_id: poolId, timeframe: tf, timestamp: c.timestamp, open: c.open, high: c.high,
+              low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${tf}`, ingested_at: utcNow(),
+            })));
+            for (const c of ohlcv) if (before.has(c.timestamp) && before.get(c.timestamp) !== c.volume) revisedCandles++;
+            repairedPools++;
+          } catch (e) {
+            failed++;
+            console.error(`repair: ${pool.pool_address} [${tf}] failed: ${(e as Error).message}`);
+          }
+          // Re-excavate regardless (final-observed filter + retraction apply).
+          retractedAll.push(...excavatePool(db, config, pool, tf).retracted);
+        }
+        summary[tf] = { affectedPools: affected.size, partialCandles: [...affected.values()].reduce((a, b) => a + b, 0), repairedPools, failedPools: failed, revisedCandles, retractedSignalIds: retractedAll };
+      }
+      const now = Math.floor(Date.now() / 1000);
+      const evalRuns = tfs.map((tf) => evaluatePendingOutcomesDetailed(db, config, now, tf));
+      const evaluated = evalRuns.reduce((a, r) => a + r.results.length, 0);
+      const errors = evalRuns.flatMap((r) => r.errors);
+      emit(flags, { repair: summary, evaluatedWindows: evaluated, errors },
+        `Repair complete: ${JSON.stringify(summary)}\nEvaluated ${evaluated} outcome window(s)${errors.length ? `; skipped corrupt: ${errors.map((e) => `#${e.signalId}`).join(", ")}` : ""}.`);
+      break;
+    }
     case "export": {
       const id = Number(positional[0]);
       if (!Number.isInteger(id)) fail("export requires a signal id");
@@ -344,13 +454,12 @@ async function main(): Promise<void> {
         fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — export uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
       const replay = replaySignal(db, id, config);
-      const payload = { signal: { ...signal, evidence: JSON.parse(signal.evidence_json) }, pool, outcomes: getOutcomes(db, id), replay, exportedAt: utcNow(), engineVersion: config.engineVersion };
+      const payload = { signal: { ...signal, evidence: parseEvidence(signal.evidence_json, id) }, pool, outcomes: getOutcomes(db, id), replay, exportedAt: utcNow(), engineVersion: config.engineVersion };
       const md = buildFieldReport(db, id, config);
       const isMd = flags.out?.endsWith(".md");
       const content = flags.json || !isMd ? JSON.stringify(payload, null, 2) : md;
       if (flags.out) {
-        mkdirSync(dirname(resolve(flags.out)), { recursive: true });
-        writeFileSync(resolve(flags.out), content);
+        writeOut(flags, content);
         emit(flags, { signalId: id, out: flags.out }, `Exported signal #${id} to ${flags.out}`);
       } else {
         console.log(content);

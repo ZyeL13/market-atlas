@@ -12,7 +12,36 @@ import { openDb, upsertPool, insertCandles, insertSignal, upsertOutcome, dbStats
 import { loadConfig } from "../dist/src/config.js";
 import { detectSignals, evaluateOutcome } from "../dist/src/engine.js";
 import { makeFixtureCandles, FIXTURE_START_TS } from "../dist/tests/fixture.js";
-import { basename } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
+  const target = resolvePath(process.cwd(), atlasDb);
+  const live = resolvePath(process.cwd(), "data/market-atlas.db");
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  if (!allowLive && real(target) === real(live)) {
+    console.error(`Refusing to run: target resolves to the live database (${live}).`);
+    process.exit(1);
+  }
+  if (existsSync(target) && !force) {
+    // Inspect WITHOUT migrating/writing: read-only open, count rows if tables exist.
+    let rows = 0;
+    try {
+      const ro = new DatabaseSync(target, { readOnly: true });
+      for (const t of ["pools", "candles", "signals", "outcomes", "reports"]) {
+        const has = ro.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
+        if (has) rows += ro.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+      }
+      ro.close();
+    } catch { /* unreadable/empty file: openDb will surface real errors */ }
+    if (rows > 0) {
+      console.error(`Refusing to run: target ${target} already holds ${rows} rows. Delete it first${allowLive ? " or pass --force" : ""}.`);
+      process.exit(1);
+    }
+  }
+  return target;
+}
+
 
 const DAY = 86400;
 
@@ -24,21 +53,11 @@ if (!atlasDb) {
   process.exit(1);
 }
 
+// Guard BEFORE opening (no schema writes on refusal): realpath identity
+// vs live DB + populated-target refusal, regardless of filename.
+guardTarget(atlasDb);
 const config = loadConfig();
 const db = openDb(config);
-
-// A non-fixture path is only allowed when the target DB is empty/new.
-// "Fixture path" means the DB filename contains "fixture" (e.g. data/fixture.db).
-if (!/fixture/i.test(basename(atlasDb))) {
-  const stats = dbStats(db);
-  const rows = (stats.pools ?? 0) + (stats.candles ?? 0) + (stats.signals ?? 0) + (stats.outcomes ?? 0) + (stats.reports ?? 0);
-  if (rows > 0) {
-    console.error(`Refusing to run: ATLAS_DB=${atlasDb} is not a fixture path and already holds data (${rows} rows).`);
-    console.error("Point ATLAS_DB at a fixture path (e.g. data/fixture.db) or an empty/new database.");
-    db.close();
-    process.exit(1);
-  }
-}
 
 const pools = [
   { address: "FIXTURE-SURVIVED", spec: { startTs: FIXTURE_START_TS, days: 60, baseVolume: 1000, spikeDay: 30, spikeMultiplier: 5, postVolume: 1200, postPriceDrift: 0.2, seed: 42 } },

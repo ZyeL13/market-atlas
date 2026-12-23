@@ -4,7 +4,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import type { AtlasConfig } from "./config.js";
-import { dbStats, dbStatsByTimeframe, getOutcomes, getPoolById, getSignalById, listSignals } from "./db.js";
+import { dbStats, dbStatsByTimeframe, getOutcomes, getPoolById, getSignalById, listSignals, parseEvidence } from "./db.js";
 import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
@@ -22,9 +22,16 @@ import { LLM_MODEL_FALLBACK } from "./llm.js";
 
 const WEB_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../web");
 
+const SECURITY_HEADERS = {
+  "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
 function json(res: ServerResponse, status: number, obj: unknown): void {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
+  res.writeHead(status, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
   res.end(body);
 }
 
@@ -49,7 +56,7 @@ function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
   const signal = getSignalById(db, id);
   if (!signal) return null;
   const pool = getPoolById(db, signal.pool_id);
-  const evidence = JSON.parse(signal.evidence_json) as unknown as Record<string, unknown>;
+  const evidence = parseEvidence(signal.evidence_json, id) as unknown as Record<string, unknown>;
   const outcomes = getOutcomes(db, id);
   const candidates = buildCandidates(db, config, id, signal.pool_id, signal.detected_at);
   const feature = (evidence.feature ?? null) as Parameters<typeof matchPatterns>[0] | null;
@@ -71,7 +78,7 @@ export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.method !== "GET") { json(res, 405, { error: "method not allowed — this API is read-only" }); return; }
       if (url.pathname === "/" || url.pathname === "/index.html") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(indexHtml) });
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(indexHtml) });
         res.end(indexHtml);
         return;
       }
@@ -108,9 +115,10 @@ export function createAtlasServer(db: DatabaseSync, config: AtlasConfig): Server
         json(res, 200, detail);
         return;
       }
-      json(res, 404, { error: `not found: ${url.pathname}` });
+      json(res, 404, { error: "not found" });
     } catch (e) {
-      json(res, 500, { error: (e as Error).message });
+      console.error("atlas web error:", (e as Error).message);
+      json(res, 500, { error: "internal error" });
     }
   });
 }

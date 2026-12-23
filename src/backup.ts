@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 /**
@@ -38,6 +38,7 @@ export function backupDatabase(db: DatabaseSync, destDir: string, now: Date = ne
   } finally {
     copy.close();
   }
+  try { chmodSync(dest, 0o600); } catch { /* best effort */ }
   if (integrity !== "ok") {
     throw new Error(`backup written to ${dest} but integrity_check reported: ${integrity}`);
   }

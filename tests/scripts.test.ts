@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFile } from "node:child_process";
@@ -66,7 +66,7 @@ test("scripts: load-fixture refuses a non-empty non-fixture DB (M7)", async () =
     db.close();
     const r = await runLoadFixture({ ATLAS_DB: dbPath });
     assert.notEqual(r.code, 0, "must exit non-zero for a non-empty non-fixture DB");
-    assert.match(r.stderr + r.stdout, /already holds data/);
+    assert.match(r.stderr + r.stdout, /already holds \d+ rows/);
     const db2 = openDb({ ...DEFAULT_CONFIG, dbPath });
     try {
       const pools = (db2.prepare("SELECT pool_address FROM pools").all() as unknown as { pool_address: string }[]).map((p) => p.pool_address);
@@ -98,46 +98,40 @@ function runRebuild(env: Record<string, string>, extraArgs: string[] = []): Prom
   });
 }
 
-test("scripts: rebuild-db-from-raw reproduces the live DB from shipped data/raw (M-DEMO)", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "atlas-m7-"));
+test("scripts: rebuild-db-from-raw reproduces a DB from raw files (M-DEMO, synthetic exact)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "atlas-rebuild-"));
   try {
+    const rawDir = join(dir, "raw");
+    mkdirSync(rawDir);
+    const T0 = 1764547200, DAY = 86400;
+    writeFileSync(join(rawDir, "2026-01-01T00-00-00-000Z_pool_abc123.json"), JSON.stringify({
+      data: {
+        attributes: { address: "POOLADDR", name: "TOK / SOL", reserve_in_usd: "50000", pool_created_at: "2025-01-01T00:00:00Z" },
+        relationships: { base_token: { data: { id: "solana_MINTADDR" } }, quote_token: { data: { id: "solana_SOLMINT" } } },
+      },
+    }));
+    const rows = Array.from({ length: 40 }, (_, d) => [T0 + d * DAY, 1, 1.03, 0.99, 1.01, d === 30 ? 5000 : 1200]).reverse();
+    writeFileSync(join(rawDir, "2026-01-01T00-01-00-000Z_ohlcv_day_def456.json"), JSON.stringify({
+      data: { attributes: { ohlcv_list: rows } }, meta: { base: { address: "MINTADDR" } },
+    }));
+    const cfgPath = join(dir, "config.json");
+    writeFileSync(cfgPath, JSON.stringify({ rawDir }));
     const dbPath = join(dir, "rebuilt.db");
-    const r = await runRebuild({ ATLAS_DB: dbPath });
+    const env = { ATLAS_DB: dbPath, ATLAS_CONFIG: cfgPath };
+    const r = await runRebuild(env);
     assert.equal(r.code, 0, `expected exit 0, got ${r.code}: ${r.stderr}`);
     assert.match(r.stdout, /no live API calls/);
     const db = openDb({ ...DEFAULT_CONFIG, dbPath });
     try {
-      const stats = (db.prepare("SELECT (SELECT COUNT(*) FROM pools) pools, (SELECT COUNT(*) FROM candles) candles, (SELECT COUNT(*) FROM snapshots) snapshots, (SELECT COUNT(*) FROM signals) signals, (SELECT COUNT(*) FROM outcomes) outcomes").get()) as unknown as Record<string, number>;
-      // Shipped data/raw grows with every scheduled scan and is pruned to
-      // the newest 200 files (F1 retention), so the rebuild reproduces a
-      // substantial subset of the live DB, not an exact copy, and exact
-      // counts would break on each accumulation run. Assert floors at the
-      // 2026-12-12 hourly-ingest scale plus structural invariants instead.
-      assert.ok(stats.pools >= 8, `expected >= 8 pools, got ${stats.pools}`);
-      assert.ok(stats.candles >= 5786, `expected >= 5786 candles, got ${stats.candles}`);
-      assert.ok(stats.snapshots >= 22, `expected >= 22 snapshots, got ${stats.snapshots}`);
-      assert.ok(stats.signals >= 189, `expected >= 189 signals, got ${stats.signals}`);
-      assert.ok(stats.outcomes >= 355, `expected >= 355 outcomes, got ${stats.outcomes}`);
-      const byTf = (table: string) => Object.fromEntries((db.prepare(`SELECT timeframe, COUNT(*) AS n FROM ${table} GROUP BY timeframe`).all() as unknown as { timeframe: string; n: number }[]).map((r) => [r.timeframe, r.n]));
-      const candlesByTf = byTf("candles");
-      assert.ok(candlesByTf.day >= 565 && candlesByTf.hour >= 5221, `candles by timeframe ${JSON.stringify(candlesByTf)}`);
-      const signalsByTf = byTf("signals");
-      assert.ok(signalsByTf.day >= 5 && signalsByTf.hour >= 184, `signals by timeframe ${JSON.stringify(signalsByTf)}`);
-      // A daily signal must be reproduced and stamped with the current
-      // engine version. (Pre-v1.4.0 this anchored on signal #1, TripleT
-      // 2026-10-24, but F1 raw retention rotated that pool's raw files out
-      // of data/raw by 2026-12-23 — verified: oldest shipped raw file is
-      // 2026-12-22 — so the anchor is now structural, not pool-specific.)
-      const s1 = db.prepare("SELECT s.detected_at, s.engine_version FROM signals s WHERE s.timeframe = 'day' ORDER BY s.detected_at ASC LIMIT 1").get() as unknown as { detected_at: number; engine_version: string } | undefined;
-      assert.ok(s1, "expected at least one reproduced daily signal");
-      assert.equal(s1.engine_version, "atlas-engine/1.3.0");
-      const survived = (db.prepare("SELECT COUNT(*) AS n FROM outcomes o JOIN signals s ON s.id = o.signal_id WHERE s.timeframe = 'day' AND o.outcome_label = 'SURVIVED'").get() as unknown as { n: number }).n;
-      assert.ok(survived >= 1, `expected >= 1 SURVIVED daily outcome in rebuilt DB, got ${survived}`);
+      const stats = db.prepare("SELECT (SELECT COUNT(*) FROM pools) pools, (SELECT COUNT(*) FROM candles) candles, (SELECT COUNT(*) FROM snapshots) snapshots, (SELECT COUNT(*) FROM signals) signals, (SELECT COUNT(*) FROM outcomes) outcomes").get() as unknown as Record<string, number>;
+      assert.deepEqual({ ...stats }, { pools: 1, candles: 40, snapshots: 1, signals: 1, outcomes: 2 });
+      const sig = db.prepare("SELECT detected_at, engine_version FROM signals").get() as unknown as { detected_at: number; engine_version: string };
+      assert.equal(sig.detected_at, T0 + 30 * DAY);
+      assert.equal(sig.engine_version, "atlas-engine/1.4.1");
     } finally { db.close(); }
-    // Second run without --force refuses (target already populated); with --force it is idempotent.
-    const r2 = await runRebuild({ ATLAS_DB: dbPath });
+    const r2 = await runRebuild(env);
     assert.notEqual(r2.code, 0, "rebuilding over a populated DB without --force must refuse");
-    const r3 = await runRebuild({ ATLAS_DB: dbPath }, ["--force"]);
+    const r3 = await runRebuild(env, ["--force"]);
     assert.equal(r3.code, 0, `expected exit 0 with --force, got ${r3.code}: ${r3.stderr}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -44,6 +44,16 @@ export function parseTimeframe(v: unknown, what = "timeframe"): Timeframe {
   throw new Error(`invalid ${what}: ${JSON.stringify(v)} (expected "day" or "hour")`);
 }
 
+/** A period candle is FINAL only once its whole period has elapsed.
+ * In-progress candles may be stored (and revised by upsert), but must never
+ * be treated as a completed period by detection/evaluation/statistics. */
+export function isFinalPeriod(timestamp: number, timeframe: Timeframe, nowTs: number): boolean {
+  return timestamp + PERIOD_SECONDS[timeframe] <= nowTs;
+}
+export function isAlignedPeriod(timestamp: number, timeframe: Timeframe): boolean {
+  return Number.isInteger(timestamp) && timestamp % PERIOD_SECONDS[timeframe] === 0;
+}
+
 /** "7d" / "24h" style window label for a period count. */
 export function windowLabel(timeframe: Timeframe, periods: number): string {
   return `${periods}${PERIOD_SUFFIX[timeframe]}`;

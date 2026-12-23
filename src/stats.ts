@@ -1,7 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { dbStats, dbStatsByTimeframe, type CandleRow, type SignalRow, type SnapshotRow } from "./db.js";
-import { evaluateOutcome, patternStats, type OutcomeLabel, type PatternStats } from "./engine.js";
+import { dbStats, dbStatsByTimeframe, parseEvidence, type CandleRow, type SignalRow, type SnapshotRow } from "./db.js";
+import { detectSignals, evaluateOutcome, isFinalObserved, patternStats, type OutcomeLabel, type PatternStats } from "./engine.js";
+import { computeFeatures } from "./features.js";
+import { isFinalPeriod } from "./timeframe.js";
 import { MAX_RAW_FILES, MAX_RAW_RESPONSES } from "./gecko.js";
 import { windowLabel, type Timeframe } from "./timeframe.js";
 
@@ -102,6 +104,10 @@ export interface TimeframePopulationStats {
   episodeCount: number;
   episodeGapSeconds: number;
   windows: WindowPopulationStats[];
+  /** Signals excluded from recomputation due to corrupt evidence. */
+  corruptSignals: number;
+  excavationCoverage: { poolsWithCandles: number; excavatedPools: number; signalPools: number };
+  rules: { survivalMinVolumeUsd: number; survivalRelativeVolumePct: number; survivalMinLiquidityUsd: number; evaluationVersion: string };
 }
 
 /**
@@ -120,54 +126,77 @@ export interface TimeframePopulationStats {
  * independent either — the null rate is a base-rate comparator, not a
  * clean control group, and its Wilson interval is likewise optimistic.
  */
+interface PoolData {
+  poolId: number; address: string;
+  candles: CandleRow[]; snaps: SnapshotRow[];
+  detectedAt: Set<number>;
+  features: ReturnType<typeof computeFeatures>;
+}
+
+function loadSignalPools(db: DatabaseSync, config: AtlasConfig, timeframe: Timeframe, nowTs: number): PoolData[] {
+  const params = timeframeParams(config, timeframe);
+  const poolRows = db.prepare(
+    "SELECT DISTINCT p.id, p.pool_address FROM pools p JOIN signals s ON s.pool_id = p.id WHERE s.timeframe = ? ORDER BY p.id",
+  ).all(timeframe) as unknown as { id: number; pool_address: string }[];
+  return poolRows.map((p) => {
+    const all = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? ORDER BY timestamp ASC")
+      .all(p.id, timeframe) as unknown as CandleRow[];
+    const candles = all.filter((c) => isFinalObserved(c, timeframe, nowTs));
+    const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC")
+      .all(p.id) as unknown as SnapshotRow[];
+    // Would-be signals under CURRENT detection logic — excluded from null
+    // even if never stored (un-excavated spike is not a "non-signal candle").
+    const detectedAt = new Set(detectSignals(p.pool_address, candles, snaps, config, timeframe, nowTs).map((d) => d.detectedAt));
+    const features = computeFeatures(candles, snaps, params.baselinePeriods, params.periodSeconds);
+    return { poolId: p.id, address: p.pool_address, candles, snaps, detectedAt, features };
+  });
+}
+
+function windowSlice(candles: CandleRow[], ts: number, windowEnd: number): CandleRow[] {
+  // candles sorted; binary-search bounds
+  let lo = 0, hi = candles.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (candles[m].timestamp <= ts) lo = m + 1; else hi = m; }
+  const start = lo; hi = candles.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (candles[m].timestamp <= windowEnd) lo = m + 1; else hi = m; }
+  return candles.slice(start, lo);
+}
+
+/**
+ * Null baseline: eligible non-signal candles in pools that HAVE signals in
+ * this timeframe (same pools), where eligibility uses the same history
+ * gates as detection and "non-signal" means current detection logic does
+ * not fire on that candle. Signal and null survival are BOTH recomputed
+ * under the current config/rules, so lift is a same-rules comparison.
+ */
 function nullBaseline(
-  db: DatabaseSync, config: AtlasConfig, timeframe: Timeframe, nowTs: number,
+  pools: PoolData[], config: AtlasConfig, timeframe: Timeframe, nowTs: number,
 ): Map<number, { labels: OutcomeLabel[]; eligible: number }> {
   const params = timeframeParams(config, timeframe);
-  const period = params.periodSeconds;
-  const baseline = params.baselinePeriods;
   const out = new Map<number, { labels: OutcomeLabel[]; eligible: number }>();
   for (const w of params.evaluationWindowsPeriods) out.set(w, { labels: [], eligible: 0 });
-
-  const poolIds = (db.prepare("SELECT DISTINCT pool_id FROM candles WHERE timeframe = ?").all(timeframe) as unknown as { pool_id: number }[])
-    .map((r) => r.pool_id);
-  const signalTs = new Map<number, Set<number>>();
-  for (const s of db.prepare("SELECT pool_id, detected_at FROM signals WHERE timeframe = ?").all(timeframe) as unknown as { pool_id: number; detected_at: number }[]) {
-    if (!signalTs.has(s.pool_id)) signalTs.set(s.pool_id, new Set());
-    signalTs.get(s.pool_id)!.add(s.detected_at);
-  }
-
-  for (const poolId of poolIds) {
-    const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? ORDER BY timestamp ASC")
-      .all(poolId, timeframe) as unknown as CandleRow[];
-    const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC")
-      .all(poolId) as unknown as SnapshotRow[];
-    const signalsHere = signalTs.get(poolId) ?? new Set<number>();
-    // Two-pointer window bounds over the sorted candle timestamps.
-    let lo = 0; // first candle >= ts - baseline*period
-    for (let i = 0; i < candles.length; i++) {
-      const c = candles[i];
-      while (candles[lo].timestamp < c.timestamp - baseline * period) lo++;
-      const presentInWindow = i - lo + 1; // candles in [ts-baseline*period, ts]
-      const completeness = Math.min(1, presentInWindow / (baseline + 1));
-      if (i < baseline) continue; // fewer than baselinePeriods prior candles
-      if (completeness < config.minCompleteness) continue;
-      if (signalsHere.has(c.timestamp)) continue; // signal candle: not null
+  for (const pool of pools) {
+    for (const f of pool.features) {
+      if (f.baselineCount < params.baselinePeriods) continue;
+      if (f.completeness < config.minCompleteness) continue;
+      if (pool.detectedAt.has(f.timestamp)) continue;
       for (const w of params.evaluationWindowsPeriods) {
-        const windowEnd = c.timestamp + w * period;
-        if (nowTs < windowEnd) continue; // window not fully elapsed yet
+        const windowEnd = f.timestamp + w * params.periodSeconds;
+        if (nowTs < windowEnd) continue;
         const bucket = out.get(w)!;
         bucket.eligible++;
-        const future = candles.slice(i + 1).filter((f) => f.timestamp <= windowEnd);
-        const snapsAfter = snaps.filter((s) => s.timestamp > c.timestamp && s.timestamp <= windowEnd);
-        bucket.labels.push(evaluateOutcome(c.timestamp, c.volume, future, snapsAfter, w, config, timeframe).label);
+        bucket.labels.push(evaluateOutcome(f.timestamp, f.volume,
+          windowSlice(pool.candles, f.timestamp, windowEnd),
+          pool.snaps.filter((s) => s.timestamp > f.timestamp && s.timestamp <= windowEnd),
+          w, config, timeframe).label);
       }
     }
   }
   return out;
 }
 
-/** Raw vs episode vs null-baseline survival per window, one timeframe. */
+/** Raw vs episode vs null-baseline survival per window, one timeframe.
+ * Signal outcomes are recomputed under current rules (not read from stored
+ * outcomes), so lift vs null is always a same-rules comparison. */
 export function timeframePopulationStats(
   db: DatabaseSync, config: AtlasConfig, timeframe: Timeframe, nowTs: number,
 ): TimeframePopulationStats {
@@ -175,21 +204,37 @@ export function timeframePopulationStats(
   const signals = db.prepare("SELECT * FROM signals WHERE timeframe = ? ORDER BY detected_at ASC, id ASC")
     .all(timeframe) as unknown as SignalRow[];
   const episodes = clusterEpisodes(signals);
-  const outcomeBySignalWindow = new Map<string, OutcomeLabel>();
-  for (const o of db.prepare(
-    "SELECT o.signal_id, o.window_periods, o.outcome_label FROM outcomes o JOIN signals s ON s.id = o.signal_id WHERE s.timeframe = ?",
-  ).all(timeframe) as unknown as { signal_id: number; window_periods: number; outcome_label: OutcomeLabel }[]) {
-    outcomeBySignalWindow.set(`${o.signal_id}:${o.window_periods}`, o.outcome_label);
+  const pools = loadSignalPools(db, config, timeframe, nowTs);
+  const poolById = new Map(pools.map((p) => [p.poolId, p]));
+  let corruptSignals = 0;
+  const recomputed = new Map<string, OutcomeLabel>();
+  for (const s of signals) {
+    let eventVolume: number;
+    try { eventVolume = parseEvidence(s.evidence_json, s.id).feature.volume; }
+    catch { corruptSignals++; continue; }
+    const pool = poolById.get(s.pool_id);
+    if (!pool) continue;
+    for (const w of params.evaluationWindowsPeriods) {
+      const windowEnd = s.detected_at + w * params.periodSeconds;
+      if (nowTs < windowEnd) continue;
+      recomputed.set(`${s.id}:${w}`, evaluateOutcome(s.detected_at, eventVolume,
+        windowSlice(pool.candles, s.detected_at, windowEnd),
+        pool.snaps.filter((x) => x.timestamp > s.detected_at && x.timestamp <= windowEnd),
+        w, config, timeframe).label);
+    }
   }
-  const nulls = nullBaseline(db, config, timeframe, nowTs);
-
+  const nulls = nullBaseline(pools, config, timeframe, nowTs);
   const windows = params.evaluationWindowsPeriods.map((w) => {
-    const rawLabels = signals
-      .map((s) => outcomeBySignalWindow.get(`${s.id}:${w}`))
-      .filter((l): l is OutcomeLabel => l !== undefined);
-    const episodeLabels = episodes
-      .map((e) => outcomeBySignalWindow.get(`${e.firstSignalId}:${w}`))
-      .filter((l): l is OutcomeLabel => l !== undefined);
+    const rawLabels = signals.map((s) => recomputed.get(`${s.id}:${w}`)).filter((l): l is OutcomeLabel => l !== undefined);
+    const episodeLabels: OutcomeLabel[] = [];
+    for (const e of episodes) {
+      // First member with a recomputed outcome (usually the first signal;
+      // fallback keeps the episode counted instead of silently dropping it).
+      for (const id of e.signalIds) {
+        const l = recomputed.get(`${id}:${w}`);
+        if (l !== undefined) { episodeLabels.push(l); break; }
+      }
+    }
     const raw = patternStats(rawLabels);
     const episodeStats = patternStats(episodeLabels);
     const nb = nulls.get(w) ?? { labels: [], eligible: 0 };
@@ -197,22 +242,26 @@ export function timeframePopulationStats(
     const lift = (rate: number | null): number | null =>
       rate !== null && nullStats.survivalRate !== null ? (rate - nullStats.survivalRate) * 100 : null;
     return {
-      windowPeriods: w,
-      raw,
-      episodes: episodeStats,
-      episodeCount: episodes.length,
-      signalCount: signals.length,
-      nullBaseline: nullStats,
-      liftPp: lift(raw.survivalRate),
-      episodeLiftPp: lift(episodeStats.survivalRate),
+      windowPeriods: w, raw, episodes: episodeStats,
+      episodeCount: episodes.length, signalCount: signals.length,
+      nullBaseline: nullStats, liftPp: lift(raw.survivalRate), episodeLiftPp: lift(episodeStats.survivalRate),
     };
   });
+  const poolsWithCandles = (db.prepare("SELECT COUNT(DISTINCT pool_id) AS n FROM candles WHERE timeframe = ?").get(timeframe) as unknown as { n: number }).n;
+  let excavatedPools = 0;
+  try {
+    excavatedPools = (db.prepare("SELECT COUNT(*) AS n FROM excavation_log e WHERE e.timeframe = ? AND EXISTS (SELECT 1 FROM candles c WHERE c.pool_id = e.pool_id AND c.timeframe = e.timeframe)").get(timeframe) as unknown as { n: number }).n;
+  } catch { excavatedPools = 0; }
   return {
-    timeframe,
-    signalCount: signals.length,
-    episodeCount: episodes.length,
-    episodeGapSeconds: EPISODE_GAP_SECONDS[timeframe],
-    windows,
+    timeframe, signalCount: signals.length, episodeCount: episodes.length,
+    episodeGapSeconds: EPISODE_GAP_SECONDS[timeframe], windows, corruptSignals,
+    excavationCoverage: { poolsWithCandles, excavatedPools, signalPools: pools.length },
+    rules: {
+      survivalMinVolumeUsd: config.survivalMinVolumeUsd,
+      survivalRelativeVolumePct: config.survivalRelativeVolumePct,
+      survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
+      evaluationVersion: config.evaluationVersion,
+    },
   };
 }
 
@@ -235,7 +284,8 @@ const liftStr = (x: number | null): string =>
 export function formatPopulationStats(stats: TimeframePopulationStats): string[] {
   const gapLabel = stats.timeframe === "day" ? "7d" : "24h";
   const lines = [
-    `${stats.timeframe}: ${stats.signalCount} signals in ${stats.episodeCount} episodes (same pool, chained gap <= ${gapLabel}; episode outcome = first signal's)`,
+    `${stats.timeframe}: ${stats.signalCount} signals in ${stats.episodeCount} episodes (same pool, chained gap <= ${gapLabel}; episode outcome = first member with an outcome)`,
+    `  rules (recomputed, same for signal + null): mean volume >= $${stats.rules.survivalMinVolumeUsd} AND >= ${stats.rules.survivalRelativeVolumePct}% of event volume, latest observed liquidity >= $${stats.rules.survivalMinLiquidityUsd} where observed (${stats.rules.evaluationVersion}); null = eligible non-signal candles in signal pools only; excavation coverage ${stats.excavationCoverage.excavatedPools}/${stats.excavationCoverage.poolsWithCandles} pools with candles (${stats.excavationCoverage.signalPools} signal pools)${stats.corruptSignals ? `; ${stats.corruptSignals} corrupt-evidence signal(s) excluded` : ""}`,
   ];
   for (const w of stats.windows) {
     lines.push(
@@ -252,6 +302,7 @@ export interface HonestyReport {
   counts: Record<string, number>;
   byTimeframe: ReturnType<typeof dbStatsByTimeframe>;
   vlrCoverage: { nonNull: number; totalSignals: number; pct: number | null };
+  corruptEvidence: number;
   signalsWithoutOutcomes: Record<Timeframe, number>;
   /** Elapsed evaluation windows with no stored outcome (should be 0 after
    * `atlas evaluate`; non-zero means evaluation has not caught up). */
@@ -267,11 +318,12 @@ export interface HonestyReport {
 export function honestyReport(db: DatabaseSync, config: AtlasConfig, nowTs: number): HonestyReport {
   const signals = db.prepare("SELECT * FROM signals").all() as unknown as SignalRow[];
   let vlrNonNull = 0;
+  let corruptEvidence = 0;
   for (const s of signals) {
     try {
-      const ev = JSON.parse(s.evidence_json) as { feature?: { vlr?: unknown } };
-      if (typeof ev.feature?.vlr === "number") vlrNonNull++;
-    } catch { /* corrupt evidence counts as no VLR, never crashes honesty */ }
+      const ev = parseEvidence(s.evidence_json, s.id);
+      if (typeof ev.feature.vlrAccel === "number") vlrNonNull++;
+    } catch { corruptEvidence++; }
   }
   const outcomeKeys = new Set(
     (db.prepare("SELECT signal_id, window_periods FROM outcomes").all() as unknown as { signal_id: number; window_periods: number }[])
@@ -294,6 +346,7 @@ export function honestyReport(db: DatabaseSync, config: AtlasConfig, nowTs: numb
   return {
     counts: dbStats(db),
     byTimeframe: dbStatsByTimeframe(db),
+    corruptEvidence,
     vlrCoverage: {
       nonNull: vlrNonNull,
       totalSignals: signals.length,
@@ -307,7 +360,7 @@ export function honestyReport(db: DatabaseSync, config: AtlasConfig, nowTs: numb
     knownLimits: [
       "No historical liquidity: OHLCV backfill carries no reserve history, so VLR is null unless a snapshot existed at/before the event — never estimated.",
       "Raw signals cluster in episodes and are not independent; episode rates are the defensible sample size, raw Wilson intervals are optimistic.",
-      "Null-baseline candles overlap each other and signal windows; the null rate is a base-rate comparator, not a clean control group. The comparison is also partly mechanical: an ordinary candle's 10%-of-event bar is far lower than a spike signal's, so negative lift does not prove the signal is harmful — it shows survival is defined relative to the event.",
+      "Null-baseline candles overlap each other and signal windows; the null rate is a base-rate comparator, not a clean control group. The comparison is also partly mechanical: an ordinary candle's relative-volume bar is far lower than a spike signal's, so negative lift does not prove the signal is harmful — it shows survival is defined relative to the event.",
       "Hourly history caps at ~1000 candles/pool from the API; young pools cannot be excavated hourly.",
       `Raw-response retention is capped (newest ${MAX_RAW_RESPONSES} rows / ${MAX_RAW_FILES} files); rebuild-from-raw reproduces a subset once pruning rotates.`,
       "Survival describes past activity under explicit rules. It is not a prediction and not a BUY/SELL signal.",
@@ -320,10 +373,11 @@ export function formatHonestyReport(r: HonestyReport): string {
   lines.push("Market Atlas — honesty readout (deterministic, stored data only)");
   lines.push(`Counts: ${Object.entries(r.counts).map(([k, v]) => `${k}=${v}`).join(", ")}`);
   lines.push(`Candles: day=${r.byTimeframe.candles.day}, hour=${r.byTimeframe.candles.hour} · Signals: day=${r.byTimeframe.signals.day}, hour=${r.byTimeframe.signals.hour}`);
-  lines.push(`VLR coverage: ${r.vlrCoverage.nonNull}/${r.vlrCoverage.totalSignals} signals have non-null VLR (${r.vlrCoverage.pct === null ? "n/a" : r.vlrCoverage.pct.toFixed(1) + "%"}) — the rest had no liquidity snapshot at/before the event`);
+  lines.push(`VLR-acceleration coverage: ${r.vlrCoverage.nonNull}/${r.vlrCoverage.totalSignals} signals have non-null VLR acceleration (gate actually applied) (${r.vlrCoverage.pct === null ? "n/a" : r.vlrCoverage.pct.toFixed(1) + "%"}) — the rest had no liquidity snapshot at/before the event`);
   lines.push(`Signals without any outcome: day=${r.signalsWithoutOutcomes.day}, hour=${r.signalsWithoutOutcomes.hour} (recent signals whose windows have not elapsed yet are expected here)`);
-  lines.push(`Elapsed windows missing an outcome: day=${r.missingElapsedWindows.day}, hour=${r.missingElapsedWindows.hour} (non-zero = run \`atlas evaluate\`)`);
-  lines.push("Survival: raw signals vs episodes vs null baseline (same $500 + 10%-of-event rules on eligible non-signal candles):");
+  lines.push(`Elapsed windows missing an outcome: day=${r.missingElapsedWindows.day}, hour=${r.missingElapsedWindows.hour} (non-zero = run \`atlas evaluate\`, which covers both timeframes)`);
+  if (r.corruptEvidence) lines.push(`Corrupt evidence rows: ${r.corruptEvidence} signal(s) excluded from recomputed stats`);
+  lines.push("Survival: raw signals vs episodes vs null baseline (both recomputed under current config rules; see per-timeframe rule line):");
   for (const tf of ["day", "hour"] as const) lines.push(...formatPopulationStats(r.population[tf]).map((l) => `  ${l}`));
   lines.push(r.selectionBias);
   lines.push("Known limits:");

@@ -115,7 +115,7 @@ test("migration 002: v1 data preserved, hourly signal coexists at a day boundary
     const db = openDb({ ...DEFAULT_CONFIG, dbPath });
     try {
       const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as unknown as { v: number };
-      assert.equal(version.v, 2);
+      assert.equal(version.v, 3);
       const daily = getSignalById(db, 5);
       assert.ok(daily, "existing signal preserved with its id");
       assert.equal(daily.timeframe, "day", "existing rows backfilled as daily");
@@ -247,12 +247,12 @@ test("evaluate: daily outcomes under atlas-eval/1.1.0 are untouched by the 1.2.0
       upsertOutcome(db, {
         signal_id: id, evaluation_window_days: w, window_periods: w,
         evaluated_at: "2026-12-10T14:22:03.000Z", outcome_label: "SURVIVED",
-        observed_metrics_json: JSON.stringify({ reason: "recorded under 1.1.0" }),
+        observed_metrics_json: JSON.stringify({ reason: "recorded under 1.1.0", eventVolumeUsd: detected[0].evidence.feature.volume }),
         evaluation_version: "atlas-eval/1.1.0",
       });
     }
     const before = JSON.stringify(db.prepare("SELECT * FROM outcomes ORDER BY id").all());
-    const results = evaluatePendingOutcomes(db, DEFAULT_CONFIG, detected[0].detectedAt + 30 * DAY, "day");
+    const results = evaluatePendingOutcomes(db, { ...DEFAULT_CONFIG, evaluationVersion: "atlas-eval/1.2.0" }, detected[0].detectedAt + 30 * DAY, "day");
     assert.equal(results.length, 0, "equivalent-version daily outcomes must not be recomputed");
     const after = JSON.stringify(db.prepare("SELECT * FROM outcomes ORDER BY id").all());
     assert.equal(after, before, "daily outcome rows must be byte-identical after evaluate");
@@ -320,7 +320,7 @@ test("report: VLR acceleration renders n/a, never n/ax", () => {
       engine_version: DEFAULT_CONFIG.engineVersion, created_at: utcNow(),
     });
     const report = buildFieldReport(db, id, DEFAULT_CONFIG);
-    assert.match(report, /VLR acceleration: n\/a \(threshold:/);
+    assert.match(report, /VLR acceleration: n\/a \(threshold at detection:/);
     assert.ok(!report.includes("n/ax"), "formatting slip must be gone");
     assert.match(report, /Timeframe: day/);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }

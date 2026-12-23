@@ -87,8 +87,8 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.3.0",
-  evaluationVersion: "atlas-eval/1.2.0",
+  engineVersion: "atlas-engine/1.4.1",
+  evaluationVersion: "atlas-eval/1.3.1",
   dbBusyTimeoutMs: 5000,
 };
 
@@ -155,6 +155,44 @@ export function validateConfig(config: AtlasConfig): void {
       fail(`timeframes.${tf}.evaluationWindowsPeriods must be a non-empty array of positive integers, got ${JSON.stringify(t.evaluationWindowsPeriods)}`);
     for (const w of t.evaluationWindowsPeriods) posInt(`timeframes.${tf}.evaluationWindowsPeriods entry`, w);
   }
+  // Bounds: degenerate/absurd values fail loudly, not silently.
+  const bounded = (name: string, v: number, lo: number, hi: number) => { if (v < lo || v > hi) fail(`${name} must be in [${lo}, ${hi}], got ${v}`); };
+  bounded("volumeAccelMultiplier", config.volumeAccelMultiplier, 0.0001, 1000);
+  bounded("vlrMultiplier", config.vlrMultiplier, 0.0001, 1000);
+  bounded("priceChangeCapPct", config.priceChangeCapPct, 0.0001, 10000);
+  bounded("scanPages", config.scanPages, 1, 20);
+  bounded("scanPerPage", config.scanPerPage, 1, 100);
+  bounded("maxRetries", config.maxRetries, 0, 5);
+  bounded("requestTimeoutMs", int("requestTimeoutMs", config.requestTimeoutMs), 100, 120000);
+  bounded("minRequestIntervalMs", int("minRequestIntervalMs", config.minRequestIntervalMs), 0, 60000);
+  bounded("dbBusyTimeoutMs", int("dbBusyTimeoutMs", config.dbBusyTimeoutMs), 0, 60000);
+  bounded("baselineDays", config.baselineDays, 1, 3650);
+  bounded("minAgeDays", config.minAgeDays, 0, 36500);
+  if (config.maxLiquidityUsd !== null && config.maxLiquidityUsd < config.minLiquidityUsd)
+    fail(`maxLiquidityUsd (${config.maxLiquidityUsd}) must be >= minLiquidityUsd (${config.minLiquidityUsd})`);
+  const checkWindows = (name: string, ws: number[]) => {
+    for (let i = 0; i < ws.length; i++) {
+      bounded(`${name} entry`, ws[i], 1, 100000);
+      if (i > 0 && ws[i] <= ws[i - 1]) fail(`${name} must be strictly increasing (sorted, no duplicates), got ${JSON.stringify(ws)}`);
+    }
+  };
+  checkWindows("evaluationWindowsDays", config.evaluationWindowsDays);
+  for (const tf of ["day", "hour"] as const) {
+    const t = config.timeframes[tf];
+    bounded(`timeframes.${tf}.baselinePeriods`, t.baselinePeriods, 1, 100000);
+    bounded(`timeframes.${tf}.minCandles`, t.minCandles, 1, 1000000);
+    checkWindows(`timeframes.${tf}.evaluationWindowsPeriods`, t.evaluationWindowsPeriods);
+    for (const k of Object.keys(t)) {
+      if (!["baselinePeriods", "evaluationWindowsPeriods", "minCandles"].includes(k))
+        fail(`timeframes.${tf}.${k} is not a known config key (typo?)`);
+    }
+  }
+  if (typeof config.network !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(config.network))
+    fail(`network must be a plain slug like "solana", got ${JSON.stringify(config.network)}`);
+  assertSafeBaseUrl("geckoTerminalBaseUrl", config.geckoTerminalBaseUrl);
+  for (const k of ["dbPath", "rawDir"] as const) {
+    if (typeof config[k] !== "string" || config[k].length === 0 || config[k].includes("\0")) fail(`${k} must be a non-empty path string`);
+  }
   // Legacy daily aliases must agree with timeframes.day — one source of truth.
   const day = config.timeframes.day;
   if (day.baselinePeriods !== config.baselineDays)
@@ -171,6 +209,17 @@ export function validateConfig(config: AtlasConfig): void {
   if (typeof config.evaluationVersion !== "string" || config.evaluationVersion.length === 0) fail(`evaluationVersion must be a non-empty string`);
 }
 
+/** Base URLs must be https (http only for explicit localhost dev). */
+export function assertSafeBaseUrl(name: string, v: unknown): void {
+  if (typeof v !== "string" || v.length === 0) throw new Error(`Invalid config: ${name} must be a non-empty URL string`);
+  let u: URL;
+  try { u = new URL(v); } catch { throw new Error(`Invalid config: ${name} is not a valid URL: ${JSON.stringify(v)}`); }
+  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local))
+    throw new Error(`Invalid config: ${name} must use https (http only for localhost), got ${u.protocol}//${u.host}`);
+  if (u.username || u.password) throw new Error(`Invalid config: ${name} must not embed credentials`);
+}
+
 /** Load atlas.config.json from cwd (or ATLAS_CONFIG path), overlaid on defaults. */
 export function loadConfig(configPath?: string): AtlasConfig {
   const path = configPath ?? process.env.ATLAS_CONFIG ?? resolve(process.cwd(), "atlas.config.json");
@@ -179,7 +228,17 @@ export function loadConfig(configPath?: string): AtlasConfig {
     validateConfig(cfg);
     return cfg;
   }
-  const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<AtlasConfig>;
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    throw new Error(`Invalid config: ${path} must contain a JSON object`);
+  const raw = parsed as Partial<AtlasConfig>;
+  // Unknown keys are almost always typos — fail loudly instead of silently
+  // running with defaults the operator thinks they changed.
+  for (const k of Object.keys(raw)) {
+    if (!(k in DEFAULT_CONFIG)) throw new Error(`Invalid config: unknown key "${k}" in ${path} (typo?)`);
+  }
+  if (raw.timeframes !== undefined && (typeof raw.timeframes !== "object" || raw.timeframes === null || Array.isArray(raw.timeframes)))
+    throw new Error(`Invalid config: timeframes must be an object`);
   const cfg: AtlasConfig = {
     ...DEFAULT_CONFIG,
     ...raw,

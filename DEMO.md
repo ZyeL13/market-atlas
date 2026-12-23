@@ -2,7 +2,7 @@
 
 Reproducible via `npm run demo` (or `bash scripts/demo.sh`). Uses stored real data; nothing in the demo is fabricated. If a step shows a limitation, that limitation is part of the demo.
 
-**Fresh clone:** the live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. The demo rebuilds it first from the shipped `data/raw/*.json` files (`scripts/rebuild-db-from-raw.mjs`, no live API calls) when the DB is missing/empty. The rebuild is deterministic and exact: 8 pools, 565 candles, 14 snapshots, 5 signals, 10 outcomes, identical evidence — verified against the live DB. A full `npm run demo` from a fresh copy of the tree (no `data/*.db`, `npm ci` first) exits 0.
+**Fresh clone:** the live database (`data/market-atlas.db`) is gitignored, so a fresh clone has none. The demo rebuilds it first from the shipped `data/raw/*.json` files (`scripts/rebuild-db-from-raw.mjs`, no live API calls) when the DB is missing/empty. The rebuild is deterministic. From the shipped `data/raw` (251 files, oldest 2026-12-10), the v1.4.0 audit measured: 29 pools, 13,971 candles (1,255 daily + 12,716 hourly), 106 snapshots, 525 signals (24 daily + 501 hourly), 1,049 outcomes, signal #1 reproduced. (An earlier revision of this file quoted the v1.2.0-era 8/565/14/5/10 — stale since hourly support and further accumulation.) Rebuild counts move with the shipped raw set; the script prints exact counts on every run. A full `npm run demo` from a fresh copy of the tree (no `data/*.db`, `npm ci` first) exits 0.
 
 ## 0:00–0:30 — Concept
 
@@ -10,7 +10,7 @@ Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COM
 
 ## 0:30–1:00 — Scan
 
-`atlas status` shows the stored live run (2026-12-10): 8 pools, 565 daily candles, 5 signals, 10 evaluated outcomes, 51 raw API responses preserved. The scan discovered 40 pools; 5 were filtered out (liquidity below the $1,000 minimum or unverifiable); 3 trending pools had only 2 candles each — too young for the 15-candle minimum, an honest limitation, not a hidden filter.
+`atlas status` shows the rebuilt database (counts printed by the rebuild step; see above). Young pools with too few candles are skipped honestly — insufficient history, not a negative finding.
 
 ## 1:00–1:40 — Excavate
 

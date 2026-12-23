@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.0 — 2026-12-23 (comprehensive audit-round-2 fix, mechanism level)
+
+Engine `atlas-engine/1.4.1`, eval `atlas-eval/1.3.1`, schema v3 (excavation_log). Thresholds untouched. Not yet pushed.
+
+- **Candle finalization (H-1 class)**: ingest upserts revisions; detection/evaluation/statistics use only final-observed candles (period elapsed AND ingested after period end — a partial fetched mid-period and never revised is never evidence). `atlas repair` re-fetches OHLCV for pools with frozen partials, re-excavates, re-evaluates. Live: 363 daily + 882 hourly partials, 431 + 868 values revised, 8 hourly signals retracted, signals 1,786 → 1,854, outcomes 3,484 → 3,551. `excavate --all` added.
+- **Evidence integrity**: re-excavation retracts signals current detection no longer produces (with outcomes/reports); evidence change invalidates dependent outcomes; replay judges under stored evidence thresholds, config drift reported as drift; corrupt evidence rows isolated per-signal in evaluate/stats/report.
+- **Statistics honesty**: null baseline restricted to signal pools, would-be-signal candles excluded by running detection, signal+null both recomputed under current config (same-rules lift), printed thresholds from actual config, excavation coverage reported, null-liquidity snapshot is not an observation (latest non-null wins, no `$undefined`), completeness = distinct aligned periods, off-grid candles rejected at ingest, VLR coverage counts VLR acceleration (live 145/1,854 = 7.8%). Null still beats signal at every window (daily 7d null 98.4% vs raw 92.1%; hourly 72h null 89.5% vs raw 84.2%, episodes 76.1%).
+- **LLM validator mechanism**: clause-level word-boundary claim detection (recommendation/prediction/accumulation, bare verdicts; negation only when it modifies the claim), number traceability across unit spellings/spelled numbers/derived percents only from real rates/non-ISO dates, string digit runs don't seed the allowlist, sections need real headings + content, symbols sanitized at ingest + delimited as untrusted in prompt, any payload/provider failure → deterministic fallback, never throw.
+- **Ingestion/CLI/config**: timeout covers body, bounded bodies, Retry-After, serialized throttle, URL-encoded path segments, https base URLs (http localhost only), raw prune only own filename pattern, load-fixture/rebuild realpath guards before opening DB, config rejects unknown keys/non-object roots/duplicate-unsorted windows/inverted liquidity/absurd bounds, CLI numeric validation, unknown command creates no DB, `--out` refuses overwrite without `--force`, read-only commands open read-only, future schema refused, DB/backup chmod 0600, `.env` gitignored, overlap boundary excluded, deterministic match tie-break, `report --json` is JSON, evaluate defaults to both timeframes.
+- **Web**: CSP/nosniff/frame-deny/no-store headers, generic 500, 404 without path echo, non-loopback serve refused without `--allow-remote`, all interpolations escaped, null-safe detail.
+- **Docs truth**: live figures regenerated post-repair and dated; test-count history corrected (38 at v1.1.0, +40 = 78); rebuild numbers attributed to the shipped raw set measurement (251 files; v1.4.0 audit: 29 pools / 525 signals / 1,049 outcomes) — v1.5.0 rebuild-from-shipped-raw not re-measured (see TEST-REPORT).
+- **Tests: 107/107 pass** (96 + 11 new in `tests/upgrade-v15.test.ts` + synthetic-exact rebuild test replacing the local-raw-dependent one).
+- Accepted limits (documented, not silent): snapshots/reports grow unbounded (retention caps cover raw only); single-candidate match scaling fallback; VLR from a single prior observation; test.skip would stay green (0 skips); backup has no fsync; web has no auth/rate-limit (loopback default, `--allow-remote` warns).
+
 ## 1.4.0 — 2026-12-23 (correctness LOWs + episode/null statistics + backup/honesty)
 
 Post-hackathon upgrade after Superteam Long Tail closed (22 Dec, no win). Engine `atlas-engine/1.3.0` (matching changed); evaluation rules unchanged, so `atlas-eval/1.2.0` stays — no outcome churn. Thresholds untouched.
@@ -13,8 +27,8 @@ Post-hackathon upgrade after Superteam Long Tail closed (22 Dec, no win). Engine
 - **Selection bias stated wherever survival appears** (status, honesty, Field Reports, LLM limitations, web overview, README): rates are conditional on discovery via trending/new lists.
 - **`atlas backup [dest-dir]`**: `VACUUM INTO` copy under `data/backups/` (gitignored), integrity-checked, refuses overwrite, prints path+size. Live backup: 35,168,256 bytes, integrity ok.
 - **`atlas honesty`**: counts, VLR coverage (live 92/1,785 = 5.2%), signals without outcomes, missing elapsed windows, raw/episode/null survival + lift, retention caps, known limits. `atlas status` and Field Reports carry the population lines too; web `/api/overview` gains `population` + `selectionBias`.
-- **Rebuild test anchor**: F1 raw retention rotated signal #1's pool out of shipped `data/raw` (oldest file now 2026-12-22), so the M-DEMO test's pool-specific assertion became structural (floors unchanged; rebuild still reproduces 29 pools / 362 signals / 651 outcomes from shipped raw).
-- **Tests: 96/96 pass** (88 + 8 new in `tests/upgrade-v14.test.ts`). Not pushed to GitHub.
+- **Rebuild test anchor**: F1 raw retention rotated signal #1's pool out of the LOCAL `data/raw` (oldest local file 2026-12-22), so the M-DEMO test's pool-specific assertion became structural. Correction (v1.5.0 audit): the SHIPPED `data/raw` still holds 251 files from 2026-12-10 and reproduces signal #1; the 29/362/651 figures were from the local rotated tree, not the shipped tree.
+- **Tests: 96/96 pass** (88 + 8 new in `tests/upgrade-v14.test.ts`). Pushed 2026-12-23 as `4f14be5`.
 
 ## 1.3.0 — 2026-12-12 (hourly-candle CLI support)
 
@@ -43,8 +57,8 @@ Post-hackathon upgrade after Superteam Long Tail closed (22 Dec, no win). Engine
 - **F1 — ingestion caps** (`src/gecko.ts`): 10 MB response cap (Content-Length pre-check + abort-on-overflow streaming), 1000-row OHLCV cap (most recent kept), error (non-2xx) bodies are no longer persisted, retention capped at newest 200 `data/raw` files / 1000 `raw_responses` rows.
 - **W1 — report serving** (`src/web.ts`): `/api/signals/<id>/report` serves the latest LLM (non-fallback) report when one exists, falling back to the latest deterministic row only otherwise; response marks the source.
 - **L3 mechanism (enabling work for re-evaluation)**: `insertSignal` upserts (re-excavation refreshes stored evidence in place, same id); new `src/evaluate.ts` (`evaluatePendingOutcomes`) recomputes outcomes whose stored `evaluation_version` differs from the configured one; `atlas evaluate` reports re-evaluated windows.
-- **Docs/version**: `package.json` 1.2.0, `package-lock.json` regenerated (was stale at 1.0.0, audit F8); README test count fixed; TEST-REPORT's false "no live rate-limit episode" line corrected (17× 429 bodies were received and preserved during the 2026-12-10 live run); v1.1.0 "38 tests" corrected to 37 (the runner counts 37 test cases in that tree).
-- **Tests: 78/78 pass** (37 at v1.1.0 + 41 new regression tests, one per audit repro case). Pushed to GitHub 2026-12-11 as commit `9cd63d7b` (97 files) on the user's "Push"; audit round 2 deferred.
+- **Docs/version**: `package.json` 1.2.0, `package-lock.json` regenerated (was stale at 1.0.0, audit F8); README test count fixed; TEST-REPORT's false "no live rate-limit episode" line corrected (17× 429 bodies were received and preserved during the 2026-12-10 live run); "38 tests" was correct (base suite executed 38/38 in the v1.4.0 audit); a later doc revision wrongly changed it to 37/+41, corrected in v1.5.0.
+- **Tests: 78/78 pass** (38 at v1.1.0 + 40 new regression tests). Pushed to GitHub 2026-12-11 as commit `9cd63d7b` (97 files) on the user's "Push"; audit round 2 deferred.
 
 ## 1.1.0 — 2026-12-10 (full MVP: Phases 5 + 7 + 8 + 9)
 

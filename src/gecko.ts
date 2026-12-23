@@ -47,6 +47,20 @@ function toNum(x: unknown): number | null {
   if (typeof x === "string" && x !== "" && Number.isFinite(Number(x))) return Number(x);
   return null;
 }
+/** Non-negative bounded quantity (reserve/volume/price): negative or absurd
+ * provider values become null (unknown), never a fake observation. */
+function toNonNeg(x: unknown, cap = 1e15): number | null {
+  const n = toNum(x);
+  return n === null || n < 0 || n > cap ? null : n;
+}
+/** Provider-controlled strings (token symbols/names) are untrusted input:
+ * strip control/markup characters and cap length at ingest so they can
+ * never carry prompt-injection payloads or break downstream caps. */
+export function sanitizeProviderString(x: unknown, maxLen = 32): string | null {
+  if (typeof x !== "string") return null;
+  const clean = x.replace(/[\u0000-\u001f\u007f<>`\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
+  return clean.length ? clean : null;
+}
 
 /** Validate + normalize one pool object from a GeckoTerminal list/detail response. Throws on bad shape. */
 export function normalizePool(item: unknown): PoolInfo {
@@ -55,7 +69,7 @@ export function normalizePool(item: unknown): PoolInfo {
   const attrs = rec.attributes as Record<string, unknown> | undefined;
   if (!attrs || typeof attrs !== "object") throw new GeckoError("pool item missing attributes");
   const address = attrs.address;
-  if (typeof address !== "string" || address.length === 0) throw new GeckoError("pool item missing address");
+  if (typeof address !== "string" || address.length === 0 || address.length > 128 || /[\s/?#]/.test(address)) throw new GeckoError("pool item missing/invalid address");
   const rel = (rec.relationships ?? {}) as Record<string, unknown>;
   const baseRel = (rel.base_token as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
   const quoteRel = (rel.quote_token as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
@@ -67,16 +81,16 @@ export function normalizePool(item: unknown): PoolInfo {
   const vol = attrs.volume_usd as Record<string, unknown> | undefined;
   return {
     poolAddress: address,
-    name: typeof attrs.name === "string" ? attrs.name : "",
+    name: sanitizeProviderString(attrs.name, 128) ?? "",
     baseTokenAddress: tokenId(baseRel),
     quoteTokenAddress: tokenId(quoteRel),
     baseTokenSymbol: null,
     quoteTokenSymbol: null,
     dex: null,
     poolCreatedAt: typeof attrs.pool_created_at === "string" ? attrs.pool_created_at : null,
-    reserveUsd: toNum(attrs.reserve_in_usd),
-    volume24hUsd: vol ? toNum(vol.h24) : null,
-    priceUsd: toNum(attrs.base_token_price_usd),
+    reserveUsd: toNonNeg(attrs.reserve_in_usd),
+    volume24hUsd: vol ? toNonNeg(vol.h24) : null,
+    priceUsd: toNonNeg(attrs.base_token_price_usd, 1e12),
   };
 }
 
@@ -103,7 +117,7 @@ export function normalizePoolList(data: unknown): { pools: PoolInfo[]; skipped: 
 
 /** Split "BASE / QUOTE" pool name into symbols. */
 export function splitPoolName(name: string): { base: string | null; quote: string | null } {
-  const parts = name.split("/").map((s) => s.trim()).filter(Boolean);
+  const parts = name.split("/").map((s) => sanitizeProviderString(s)).filter((s): s is string => s !== null);
   return { base: parts[0] ?? null, quote: parts[1] ?? null };
 }
 
@@ -117,7 +131,7 @@ export const MIN_CANDLE_TIMESTAMP = 1420070400; // 2015-01-01 UTC
 export const MAX_CANDLE_TIMESTAMP = 4102444800; // 2100-01-01 UTC
 
 /** Validate + normalize an OHLCV list: [ts, open, high, low, close, volume]. Skips malformed rows, never invents values. */
-export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
+export function normalizeOhlcv(data: unknown, periodSeconds?: number): OhlcvCandle[] {
   // Real shape (verified live): { data: { type: "ohlcv_request_response",
   // attributes: { ohlcv_list: [...] } } }. Accept a bare attributes object too.
   const root = data as Record<string, unknown> | undefined;
@@ -136,13 +150,16 @@ export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
     // Volume may be exactly 0 — a period with no trades is legitimate data,
     // not corruption — but never negative.
     if (!Number.isInteger(ts) || ts < MIN_CANDLE_TIMESTAMP || ts > MAX_CANDLE_TIMESTAMP) continue;
+    if (periodSeconds !== undefined && ts % periodSeconds !== 0) continue; // off-grid period: not a period candle
     if (o <= 0 || h <= 0 || l <= 0 || c <= 0 || v < 0) continue;
+    if (o > 1e12 || h > 1e12 || l > 1e12 || c > 1e12 || v > 1e15) continue; // absurd magnitudes
     if (h < Math.max(o, c) || l > Math.min(o, c)) continue; // internally inconsistent candle: skip
     out.push({ timestamp: ts, open: o, high: h, low: l, close: c, volume: v });
   }
   // Cap rows per response (F1). GeckoTerminal returns newest-first, so the
   // first MAX_OHLCV_ROWS are the most recent — keep those, drop older rows.
-  const capped = out.slice(0, MAX_OHLCV_ROWS);
+  const dedup = [...new Map(out.map((c) => [c.timestamp, c])).values()];
+  const capped = dedup.slice(0, MAX_OHLCV_ROWS);
   // GeckoTerminal returns newest-first; store oldest-first for the engine.
   capped.sort((a, b) => a.timestamp - b.timestamp);
   return capped;
@@ -150,6 +167,7 @@ export function normalizeOhlcv(data: unknown): OhlcvCandle[] {
 
 export class GeckoTerminalClient {
   private lastCallAt = 0;
+  private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly config: AtlasConfig, private readonly db?: DatabaseSync) {}
 
   private async throttle(): Promise<void> {
@@ -158,9 +176,6 @@ export class GeckoTerminalClient {
     this.lastCallAt = Date.now();
   }
 
-  /** Read a response body with a hard size cap (F1): Content-Length pre-check
-   * plus an abort-on-overflow stream reader, so an unbounded body can never
-   * OOM the process. Throws GeckoError (not retried) on overflow. */
   private async readBodyWithCap(res: Response): Promise<string> {
     const len = res.headers.get("content-length");
     if (len !== null && Number(len) > MAX_RESPONSE_BYTES) {
@@ -187,9 +202,17 @@ export class GeckoTerminalClient {
     return Buffer.concat(chunks).toString("utf-8");
   }
 
-  /** GET with timeout, >=2s spacing, exponential backoff on 429/5xx/network errors. */
+  /** GET with timeout covering headers AND body, serialized spacing,
+   * backoff on 429/5xx/network errors honoring Retry-After. */
   async get(path: string): Promise<unknown> {
-    const url = `${this.config.geckoTerminalBaseUrl}${path}`;
+    const run = () => this.getInner(path);
+    const result = this.queue.then(run, run);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async getInner(path: string): Promise<unknown> {
+    const url = `${this.config.geckoTerminalBaseUrl.replace(/\/$/, "")}${path}`;
     let attempt = 0;
     let delayMs = 1000;
     for (;;) {
@@ -199,24 +222,28 @@ export class GeckoTerminalClient {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), this.config.requestTimeoutMs);
         let res: Response;
+        let text: string;
         try {
           res = await fetch(url, {
-            signal: ctrl.signal,
-            headers: { Accept: "application/json;version=20230302", "User-Agent": "market-atlas/1.0" },
+            signal: ctrl.signal, redirect: "error",
+            headers: { Accept: "application/json;version=20230302", "User-Agent": "market-atlas/1.5" },
           });
+          text = await this.readBodyWithCap(res); // timeout still armed: slow body aborts
         } finally { clearTimeout(timer); }
-        const text = await this.readBodyWithCap(res);
         if (res.status === 429 || res.status >= 500) {
-          // F1: error bodies are NOT persisted (the old code stored every 429
-          // body into raw_responses + data/raw). Retried, then thrown.
           if (attempt > this.config.maxRetries) throw new GeckoError(`GeckoTerminal ${res.status} after ${attempt} attempts: ${path}`, res.status);
-          await new Promise((r) => setTimeout(r, delayMs));
+          const ra = Number(res.headers.get("retry-after"));
+          const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 120000) : delayMs;
+          await new Promise((r) => setTimeout(r, wait));
           delayMs *= 2;
           continue;
         }
         if (!res.ok) throw new GeckoError(`GeckoTerminal HTTP ${res.status}: ${path}`, res.status);
-        this.persistRaw(path, url, text); // only 2xx bodies are persisted
-        return JSON.parse(text) as unknown;
+        let parsed: unknown;
+        try { parsed = JSON.parse(text) as unknown; }
+        catch { throw new GeckoError(`GeckoTerminal returned invalid JSON: ${path}`, res.status); }
+        this.persistRaw(path, url, text); // only valid 2xx JSON is persisted
+        return parsed;
       } catch (err) {
         if (err instanceof GeckoError) throw err;
         if (attempt > this.config.maxRetries) throw new GeckoError(`GeckoTerminal request failed after ${attempt} attempts: ${path} (${(err as Error).message})`);
@@ -240,8 +267,9 @@ export class GeckoTerminalClient {
       const name = `${stamp}_${kind}_${Math.random().toString(36).slice(2, 8)}.json`;
       writeFileSync(join(dir, name), body);
       // Prune data/raw to the newest MAX_RAW_FILES files (F1).
+      const ownPattern = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(trending_pools|new_pools|ohlcv_day|ohlcv_hour|pool)_[a-z0-9]{6}\.json$/;
       const files = readdirSync(dir)
-        .filter((f) => f.endsWith(".json"))
+        .filter((f) => ownPattern.test(f)) // only ever delete files WE wrote
         .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
         .sort((a, b) => b.t - a.t);
       for (const extra of files.slice(MAX_RAW_FILES)) rmSync(join(dir, extra.f));
@@ -249,17 +277,17 @@ export class GeckoTerminalClient {
   }
 
   async trendingPools(page = 1): Promise<{ pools: PoolInfo[]; skipped: number }> {
-    const json = await this.get(`/networks/${this.config.network}/trending_pools?page=${page}`);
+    const json = await this.get(`/networks/${encodeURIComponent(this.config.network)}/trending_pools?page=${encodeURIComponent(String(page))}`);
     return normalizePoolList((json as Record<string, unknown>).data);
   }
 
   async newPools(page = 1): Promise<{ pools: PoolInfo[]; skipped: number }> {
-    const json = await this.get(`/networks/${this.config.network}/new_pools?page=${page}`);
+    const json = await this.get(`/networks/${encodeURIComponent(this.config.network)}/new_pools?page=${encodeURIComponent(String(page))}`);
     return normalizePoolList((json as Record<string, unknown>).data);
   }
 
   async poolDetail(poolAddress: string): Promise<PoolInfo> {
-    const json = await this.get(`/networks/${this.config.network}/pools/${poolAddress}?include=base_token,quote_token,dex`);
+    const json = await this.get(`/networks/${encodeURIComponent(this.config.network)}/pools/${encodeURIComponent(poolAddress)}?include=base_token,quote_token,dex`);
     const data = (json as Record<string, unknown>).data;
     if (!data) throw new GeckoError(`pool not found: ${poolAddress}`, 404);
     const pool = normalizePool(data);
@@ -269,11 +297,11 @@ export class GeckoTerminalClient {
         const rec = inc as Record<string, unknown>;
         if (rec.type === "token" && typeof rec.id === "string") {
           const attrs = rec.attributes as Record<string, unknown> | undefined;
-          const sym = attrs && typeof attrs.symbol === "string" ? attrs.symbol : null;
+          const sym = attrs ? sanitizeProviderString(attrs.symbol) : null;
           if (rec.id.endsWith(`_${pool.baseTokenAddress ?? ""}`) || (pool.baseTokenAddress && rec.id === `${this.config.network}_${pool.baseTokenAddress}`)) pool.baseTokenSymbol = sym;
           if (rec.id.endsWith(`_${pool.quoteTokenAddress ?? ""}`) || (pool.quoteTokenAddress && rec.id === `${this.config.network}_${pool.quoteTokenAddress}`)) pool.quoteTokenSymbol = sym;
         }
-        if (rec.type === "dex" && typeof rec.id === "string") pool.dex = rec.id;
+        if (rec.type === "dex" && typeof rec.id === "string") pool.dex = sanitizeProviderString(rec.id, 64);
       }
     }
     if (!pool.baseTokenSymbol || !pool.quoteTokenSymbol) {
@@ -285,13 +313,13 @@ export class GeckoTerminalClient {
   }
 
   async dailyOhlcv(poolAddress: string, limit = 1000): Promise<OhlcvCandle[]> {
-    const json = await this.get(`/networks/${this.config.network}/pools/${poolAddress}/ohlcv/day?aggregate=1&limit=${limit}&currency=usd`);
-    return normalizeOhlcv(json);
+    const json = await this.get(`/networks/${encodeURIComponent(this.config.network)}/pools/${encodeURIComponent(poolAddress)}/ohlcv/day?aggregate=1&limit=${encodeURIComponent(String(limit))}&currency=usd`);
+    return normalizeOhlcv(json, 86400);
   }
 
   async hourlyOhlcv(poolAddress: string, limit = 1000): Promise<OhlcvCandle[]> {
-    const json = await this.get(`/networks/${this.config.network}/pools/${poolAddress}/ohlcv/hour?aggregate=1&limit=${limit}&currency=usd`);
-    return normalizeOhlcv(json);
+    const json = await this.get(`/networks/${encodeURIComponent(this.config.network)}/pools/${encodeURIComponent(poolAddress)}/ohlcv/hour?aggregate=1&limit=${encodeURIComponent(String(limit))}&currency=usd`);
+    return normalizeOhlcv(json, 3600);
   }
 }
 

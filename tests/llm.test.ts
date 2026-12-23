@@ -73,7 +73,7 @@ test("llm payload: compact, no raw candles, under the size cap", () => {
     assert.ok(payload.limitations.length >= 3);
     const { system, user } = buildLlmPrompt(payload);
     assert.match(system, /NEVER compute, invent, or modify numbers/);
-    assert.match(system, /BUY\/SELL/);
+    assert.match(system, /recommendation|accumulation/);
     assert.ok(user.includes(`"id": ${id}`));
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -112,7 +112,7 @@ test("llm validation: BUY recommendation, accumulation claim, missing section ar
   try {
     const payload = buildLlmPayload(db, id, DEFAULT_CONFIG);
     const base = faithfulText(payload);
-    assert.ok(validateLlmReport(base + "\nWe recommend buying this token now.\n", payload).some((i) => /BUY\/SELL/.test(i)));
+    assert.ok(validateLlmReport(base + "\nWe recommend buying this token now.\n", payload).some((i) => /recommendation|accumulation/.test(i)));
     assert.ok(validateLlmReport(base + "\nThis shows accumulation by large buyers.\n", payload).some((i) => /accumulat/.test(i)));
     const noSection6 = base.split("## 6.")[0];
     assert.ok(validateLlmReport(noSection6, payload).some((i) => /uncertaint/.test(i)));
@@ -153,12 +153,12 @@ test("llm validation: bare BUY/SELL verdicts are caught (M3)", () => {
       "Verdict: long",
       "Buy now before it moves.",
     ]) {
-      assert.ok(validateLlmReport(base + `\n${line}\n`, payload).some((i) => /BUY\/SELL/.test(i)), `"${line}" was not flagged`);
+      assert.ok(validateLlmReport(base + `\n${line}\n`, payload).some((i) => /recommendation|accumulation/.test(i)), `"${line}" was not flagged`);
     }
     // "long run" prose without a trigger word must NOT be flagged.
     assert.deepEqual(validateLlmReport(base + "\nIn the long run, turnover tends to normalise.\n", payload), []);
     // Existing control still works.
-    assert.ok(validateLlmReport(base + "\nWe recommend buying this token now.\n", payload).some((i) => /BUY\/SELL/.test(i)));
+    assert.ok(validateLlmReport(base + "\nWe recommend buying this token now.\n", payload).some((i) => /recommendation|accumulation/.test(i)));
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -1,11 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { AtlasConfig } from "./config.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -155,6 +155,20 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 `;
 
+/** Migration 003 — excavation coverage log (schema v3, v1.5.0): which
+ * pool/timeframes have actually been excavated, so statistics can report
+ * coverage instead of assuming every ingested pool was analysed. */
+const MIGRATION_003 = `
+CREATE TABLE IF NOT EXISTS excavation_log (
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  timeframe TEXT NOT NULL CHECK (timeframe IN ('day','hour')),
+  excavated_at TEXT NOT NULL,
+  candle_count INTEGER NOT NULL,
+  signal_count INTEGER NOT NULL,
+  PRIMARY KEY (pool_id, timeframe)
+);
+`;
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -226,30 +240,84 @@ export function utcNow(): string {
   return new Date().toISOString();
 }
 
-export function openDb(config: AtlasConfig): DatabaseSync {
+export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): DatabaseSync {
   const dbPath = resolve(process.cwd(), process.env.ATLAS_DB ?? config.dbPath);
+  if (opts.readOnly) {
+    if (!existsSync(dbPath)) throw new Error(`database not found: ${dbPath} — run 'atlas init' first`);
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout = ${Math.trunc(config.dbBusyTimeoutMs)};`);
+    assertSchemaSupported(db);
+    return db;
+  }
   mkdirSync(dirname(dbPath), { recursive: true });
+  const existed = existsSync(dbPath);
   const db = new DatabaseSync(dbPath);
+  try { chmodSync(dbPath, 0o600); } catch { /* perms best-effort on exotic fs */ }
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA journal_mode = WAL;");
+  if (existed) assertSchemaSupported(db);
+  const jm = db.prepare("PRAGMA journal_mode = WAL;").get() as unknown as { journal_mode: string } | undefined;
+  if (jm && jm.journal_mode !== "wal") {
+    // Not fatal (some filesystems refuse WAL) but never silent.
+    console.error(`atlas: warning: journal_mode is ${jm.journal_mode}, not wal`);
+  }
   db.exec("PRAGMA synchronous = NORMAL;");
-  // A second writer waits (up to this timeout) instead of failing instantly
-  // with "database is locked" (M6). Default 5000ms, via config.dbBusyTimeoutMs.
-  db.exec(`PRAGMA busy_timeout = ${config.dbBusyTimeoutMs};`);
+  db.exec(`PRAGMA busy_timeout = ${Math.trunc(config.dbBusyTimeoutMs)};`);
   db.exec(MIGRATION_001);
-  // Migration 002 applies iff the v1 signals table lacks the timeframe column
-  // (fresh DBs get v1 from MIGRATION_001, then upgrade through the same path
-  // as existing live DBs, so both are exercised identically).
   const signalCols = db.prepare("PRAGMA table_info(signals)").all() as unknown as { name: string }[];
   if (!signalCols.some((c) => c.name === "timeframe")) {
     db.exec(MIGRATION_002);
     db.exec("PRAGMA foreign_keys = ON;");
   }
+  db.exec(MIGRATION_003);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
   }
   return db;
+}
+
+/** Refuse a DB written by a newer schema instead of mangling it. */
+function assertSchemaSupported(db: DatabaseSync): void {
+  const has = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'").get();
+  if (!has) return;
+  const row = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as unknown as { v: number | null };
+  if (row.v !== null && row.v > SCHEMA_VERSION) {
+    throw new Error(`database schema v${row.v} is newer than this build supports (v${SCHEMA_VERSION}); refusing to open`);
+  }
+}
+
+export function recordExcavation(db: DatabaseSync, poolId: number, timeframe: Timeframe, candleCount: number, signalCount: number): void {
+  db.prepare(`INSERT INTO excavation_log (pool_id, timeframe, excavated_at, candle_count, signal_count)
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT(pool_id, timeframe) DO UPDATE SET
+    excavated_at = excluded.excavated_at, candle_count = excluded.candle_count, signal_count = excluded.signal_count`)
+    .run(poolId, timeframe, utcNow(), candleCount, signalCount);
+}
+
+/** Validated evidence parse: corrupt rows fail with a clear, attributable
+ * error (callers isolate per-signal) instead of a bare TypeError. */
+export interface ParsedEvidence {
+  feature: { volume: number; volumeBaseline: number | null; volumeAccel: number | null; priceChangePct: number | null; volatilityPct: number | null; vlr: number | null; vlrAccel: number | null; completeness: number; baselineCount: number; timestamp?: number };
+  thresholds?: { volumeAccelMultiplier: number; vlrMultiplier: number; priceChangeCapPct: number; minCompleteness: number; minBaselineCandles: number };
+  liquidityNote: string; interpretation: string;
+  [k: string]: unknown;
+}
+export function parseEvidence(json: string, signalId?: number): ParsedEvidence {
+  let ev: unknown;
+  try { ev = JSON.parse(json); } catch { throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: not valid JSON`); }
+  const e = ev as ParsedEvidence;
+  const f = e?.feature as ParsedEvidence["feature"] | undefined;
+  const numOrNull = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v));
+  if (!e || typeof e !== "object" || !f || typeof f !== "object"
+    || typeof f.volume !== "number" || !Number.isFinite(f.volume)
+    || !numOrNull(f.volumeBaseline) || !numOrNull(f.volumeAccel) || !numOrNull(f.priceChangePct)
+    || !numOrNull(f.volatilityPct) || !numOrNull(f.vlr) || !numOrNull(f.vlrAccel)
+    || typeof f.completeness !== "number" || !Number.isFinite(f.completeness)
+    || typeof f.baselineCount !== "number") {
+    throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: missing/invalid feature fields`);
+  }
+  if (typeof e.liquidityNote !== "string") e.liquidityNote = "";
+  if (typeof e.interpretation !== "string") e.interpretation = "";
+  return e;
 }
 
 export function upsertPool(db: DatabaseSync, p: {
@@ -282,19 +350,26 @@ export function getPoolById(db: DatabaseSync, id: number): PoolRow | undefined {
   return db.prepare("SELECT * FROM pools WHERE id = ?").get(id) as PoolRow | undefined;
 }
 
-/** Insert candles, skipping duplicates (UNIQUE pool_id+timeframe+timestamp). Returns # newly inserted. */
+/** Insert candles; REVISED values for an existing period overwrite the
+ * stored row (candle finalization: a partial in-progress candle first seen
+ * mid-period must converge to its finalized values on re-ingest, never
+ * freeze). Returns # newly inserted (revisions do not count as new). */
 export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]): number {
   let inserted = 0;
-  const stmt = db.prepare(`INSERT OR IGNORE INTO candles
+  const exists = db.prepare("SELECT 1 FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp = ?");
+  const stmt = db.prepare(`INSERT INTO candles
     (pool_id, timeframe, timestamp, open, high, low, close, volume, source, ingested_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  // Multi-row write in one explicit transaction (DatabaseSync has no
-  // typed .transaction() in @types/node 24; BEGIN/COMMIT is equivalent).
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pool_id, timeframe, timestamp) DO UPDATE SET
+      open = excluded.open, high = excluded.high, low = excluded.low,
+      close = excluded.close, volume = excluded.volume,
+      source = excluded.source, ingested_at = excluded.ingested_at`);
   db.exec("BEGIN IMMEDIATE");
   try {
     for (const c of candles) {
-      const r = stmt.run(c.pool_id, c.timeframe, c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.source, c.ingested_at);
-      inserted += Number(r.changes);
+      const isNew = !exists.get(c.pool_id, c.timeframe, c.timestamp);
+      stmt.run(c.pool_id, c.timeframe, c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.source, c.ingested_at);
+      if (isNew) inserted++;
     }
     db.exec("COMMIT");
   } catch (e) {
@@ -335,6 +410,8 @@ export function snapshotAtOrBefore(db: DatabaseSync, poolId: number, ts: number)
  */
 export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id" | "timeframe"> & { timeframe?: Timeframe }): number {
   const timeframe = parseTimeframe(s.timeframe ?? "day", "signal timeframe");
+  const prior = db.prepare("SELECT id, evidence_json FROM signals WHERE pool_id = ? AND signal_type = ? AND timeframe = ? AND detected_at = ?")
+    .get(s.pool_id, s.signal_type, timeframe, s.detected_at) as unknown as { id: number; evidence_json: string } | undefined;
   db.prepare(`INSERT INTO signals
     (pool_id, signal_type, timeframe, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -347,7 +424,32 @@ export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id" | "timefr
     .run(s.pool_id, s.signal_type, timeframe, s.detected_at, s.baseline_value, s.observed_value, s.price_change_pct, s.evidence_json, s.engine_version, s.created_at);
   const row = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND timeframe = ? AND detected_at = ?")
     .get(s.pool_id, s.signal_type, timeframe, s.detected_at) as unknown as { id: number };
+  // Evidence changed => dependent outcomes are stale; delete them so the
+  // next evaluate recomputes from the new evidence (never silently keep).
+  if (prior && prior.evidence_json !== s.evidence_json) {
+    db.prepare("DELETE FROM outcomes WHERE signal_id = ?").run(row.id);
+  }
   return row.id;
+}
+
+/** Retract stored signals for a pool/timeframe that current detection no
+ * longer produces (data finalized, config changed, engine fixed). Their
+ * outcomes and reports go with them. Returns retracted signal ids. */
+export function retractStaleSignals(db: DatabaseSync, poolId: number, timeframe: Timeframe, keepDetectedAt: Set<number>): number[] {
+  const rows = db.prepare("SELECT id, detected_at FROM signals WHERE pool_id = ? AND timeframe = ?")
+    .all(poolId, timeframe) as unknown as { id: number; detected_at: number }[];
+  const stale = rows.filter((r) => !keepDetectedAt.has(r.detected_at));
+  if (stale.length === 0) return [];
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const r of stale) {
+      db.prepare("DELETE FROM outcomes WHERE signal_id = ?").run(r.id);
+      db.prepare("DELETE FROM reports WHERE signal_id = ?").run(r.id);
+      db.prepare("DELETE FROM signals WHERE id = ?").run(r.id);
+    }
+    db.exec("COMMIT");
+  } catch (e) { db.exec("ROLLBACK"); throw e; }
+  return stale.map((r) => r.id);
 }
 
 export function getSignalById(db: DatabaseSync, id: number): SignalRow | undefined {

@@ -42,59 +42,75 @@ export function completenessRatio(candles: CandleRow[], upToIndex: number, lookb
   const start = end - lookbackPeriods * periodSeconds;
   const expected = lookbackPeriods + 1;
   if (expected <= 0) return 1;
-  let present = 0;
+  const periods = new Set<number>();
   for (let i = upToIndex; i >= 0; i--) {
-    if (candles[i].timestamp < start) break;
-    present++;
+    const ts = candles[i].timestamp;
+    if (ts < start) break;
+    if (ts <= end && ts % periodSeconds === 0) periods.add(ts);
   }
-  return Math.min(1, present / expected);
+  return Math.min(1, periods.size / expected);
 }
 
 export function computeFeatures(
-  candles: CandleRow[],
+  candlesIn: CandleRow[],
   snapshots: SnapshotRow[],
   baselinePeriods: number,
   periodSeconds = 86400,
 ): DayFeatures[] {
+  // Canonical candle set: aligned, sane, one row per distinct period
+  // (last revision wins). Off-grid/duplicate/corrupt rows can never inflate
+  // completeness or baselines.
+  const byTs = new Map<number, CandleRow>();
+  for (const c of candlesIn) {
+    if (!Number.isInteger(c.timestamp) || c.timestamp % periodSeconds !== 0) continue;
+    if (![c.open, c.high, c.low, c.close, c.volume].every(Number.isFinite)) continue;
+    if (c.open <= 0 || c.high <= 0 || c.low <= 0 || c.close <= 0 || c.volume < 0) continue;
+    byTs.set(c.timestamp, c);
+  }
+  const candles = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
   const out: DayFeatures[] = [];
-  // Snapshots sorted ascending; pointer walks with the candle index (point-in-time).
-  const snaps = [...snapshots].sort((a, b) => a.timestamp - b.timestamp);
+  // Only snapshots that actually OBSERVE liquidity count; a null-liquidity
+  // snapshot is not an observation and must not mask an earlier real one.
+  const snaps = snapshots
+    .filter((s) => s.liquidity_usd !== null && Number.isFinite(s.liquidity_usd) && s.liquidity_usd > 0)
+    .sort((a, b) => a.timestamp - b.timestamp);
+  const snapAt = (ts: number): SnapshotRow | undefined => {
+    let lo = 0, hi = snaps.length - 1, ans: SnapshotRow | undefined;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (snaps[mid].timestamp <= ts) { ans = snaps[mid]; lo = mid + 1; } else hi = mid - 1; }
+    return ans;
+  };
+  // Sliding baseline over prior distinct periods inside the calendar window.
+  let winLo = 0;
+  let volSum = 0;
+  const vlrOf = candles.map((c) => { const s = snapAt(c.timestamp); return s ? c.volume / (s.liquidity_usd as number) : null; });
+  let vlrSum = 0, vlrCount = 0;
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
-    const prior = candles.slice(Math.max(0, i - baselinePeriods), i);
-    const priorVolumes = prior.map((p) => p.volume).filter((v) => Number.isFinite(v));
-    const volumeBaseline = mean(priorVolumes);
-    const volumeAccel = volumeBaseline !== null && volumeBaseline > 0 ? c.volume / volumeBaseline : null;
-
-    // VLR: only the latest snapshot at/before THIS candle's timestamp. A snapshot taken
-    // today must never be used to compute VLR for a candle from last month (look-ahead).
-    let snap: SnapshotRow | undefined;
-    for (const s of snaps) { if (s.timestamp <= c.timestamp) snap = s; else break; }
-    const vlr = snap && snap.liquidity_usd !== null && snap.liquidity_usd > 0 ? c.volume / snap.liquidity_usd : null;
-
-    // VLR baseline: VLR of each prior candle, each using the snapshot valid at THAT candle.
-    const priorVlrs: number[] = [];
-    for (const p of prior) {
-      let ps: SnapshotRow | undefined;
-      for (const s of snaps) { if (s.timestamp <= p.timestamp) ps = s; else break; }
-      if (ps && ps.liquidity_usd !== null && ps.liquidity_usd > 0) priorVlrs.push(p.volume / ps.liquidity_usd);
+    // Baseline = nearest baselinePeriods prior distinct periods (calendar
+    // gaps are judged by completeness, not by shrinking the baseline —
+    // requiring all N inside the calendar window would silently tighten
+    // the gate to completeness 1.0).
+    while (winLo < i && i - winLo > baselinePeriods) {
+      volSum -= candles[winLo].volume;
+      if (vlrOf[winLo] !== null) { vlrSum -= vlrOf[winLo] as number; vlrCount--; }
+      winLo++;
     }
-    const vlrBaseline = mean(priorVlrs);
+    const baselineCount = i - winLo;
+    const volumeBaseline = baselineCount > 0 ? volSum / baselineCount : null;
+    const volumeAccel = volumeBaseline !== null && volumeBaseline > 0 ? c.volume / volumeBaseline : null;
+    const vlr = vlrOf[i];
+    const vlrBaseline = vlrCount > 0 ? vlrSum / vlrCount : null;
     const vlrAccel = vlr !== null && vlrBaseline !== null && vlrBaseline > 0 ? vlr / vlrBaseline : null;
-
     out.push({
       timestamp: c.timestamp,
       open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume,
       priceChangePct: priceChangePct(c.open, c.close),
-      volatilityPct: c.open !== 0 ? ((c.high - c.low) / c.open) * 100 : null,
-      volumeBaseline,
-      volumeAccel,
-      baselineCount: priorVolumes.length,
-      vlr,
-      vlrBaseline,
-      vlrAccel,
+      volatilityPct: Number.isFinite(c.open) && c.open !== 0 && Number.isFinite(c.high) && Number.isFinite(c.low) ? ((c.high - c.low) / c.open) * 100 : null,
+      volumeBaseline, volumeAccel, baselineCount, vlr, vlrBaseline, vlrAccel,
       completeness: completenessRatio(candles, i, baselinePeriods, periodSeconds),
     });
+    volSum += c.volume;
+    if (vlr !== null) { vlrSum += vlr; vlrCount++; }
   }
   return out;
 }

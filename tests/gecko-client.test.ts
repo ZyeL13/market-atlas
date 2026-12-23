@@ -123,11 +123,13 @@ test("gecko: raw retention prunes data/raw to newest 200 files and raw_responses
     // Pre-fill beyond both caps.
     const { mkdirSync } = await import("node:fs");
     mkdirSync(rawDir, { recursive: true });
-    for (let i = 0; i < MAX_RAW_FILES + 5; i++) writeFileSync(join(rawDir, `old-${String(i).padStart(3, "0")}.json`), "{}");
+    for (let i = 0; i < MAX_RAW_FILES + 5; i++) writeFileSync(join(rawDir, `2026-01-01T00-00-${String(i % 60).padStart(2, "0")}-000Z_pool_${String(i).padStart(6, "0")}.json`), "{}");
+    writeFileSync(join(rawDir, "user-keepme.json"), "{}");
     for (let i = 0; i < MAX_RAW_RESPONSES + 5; i++) storeRaw(db, "pool", null, "https://example.invalid/x", "{}");
     const client = new GeckoTerminalClient({ ...config, geckoTerminalBaseUrl: base }, db);
     await client.get("/networks/solana/trending_pools?page=1");
-    assert.ok(readdirSync(rawDir).length <= MAX_RAW_FILES, `raw files pruned to ${MAX_RAW_FILES}`);
+    assert.ok(readdirSync(rawDir).filter((f) => f !== "user-keepme.json").length <= MAX_RAW_FILES, `own raw files pruned to ${MAX_RAW_FILES}`);
+    assert.ok(readdirSync(rawDir).includes("user-keepme.json"), "foreign files are never pruned");
     const rows = (db.prepare("SELECT COUNT(*) AS n FROM raw_responses").get() as unknown as { n: number }).n;
     assert.equal(rows, MAX_RAW_RESPONSES, "raw_responses pruned to newest 1000 rows");
   } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }

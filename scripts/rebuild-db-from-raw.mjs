@@ -33,8 +33,38 @@
  * silently mix rebuilt rows with live ones).
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { openDb, upsertPool, insertCandles, insertSnapshot, insertSignal, getCandles, dbStats, utcNow } from "../dist/src/db.js";
+import { join, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+function guardTarget(atlasDb, { allowLive = false, force = false } = {}) {
+  const target = resolvePath(process.cwd(), atlasDb);
+  const live = resolvePath(process.cwd(), "data/market-atlas.db");
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  if (!allowLive && real(target) === real(live)) {
+    console.error(`Refusing to run: target resolves to the live database (${live}).`);
+    process.exit(1);
+  }
+  if (existsSync(target) && !force) {
+    // Inspect WITHOUT migrating/writing: read-only open, count rows if tables exist.
+    let rows = 0;
+    try {
+      const ro = new DatabaseSync(target, { readOnly: true });
+      for (const t of ["pools", "candles", "signals", "outcomes", "reports"]) {
+        const has = ro.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
+        if (has) rows += ro.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+      }
+      ro.close();
+    } catch { /* unreadable/empty file: openDb will surface real errors */ }
+    if (rows > 0) {
+      console.error(`Refusing to run: target ${target} already holds ${rows} rows. Delete it first${allowLive ? " or pass --force" : ""}.`);
+      process.exit(1);
+    }
+  }
+  return target;
+}
+
+import { openDb, upsertPool, insertCandles, insertSnapshot, insertSignal, getCandles, dbStats, utcNow, recordExcavation, retractStaleSignals } from "../dist/src/db.js";
 import { loadConfig } from "../dist/src/config.js";
 import { normalizePool, normalizeOhlcv } from "../dist/src/gecko.js";
 import { detectSignals } from "../dist/src/engine.js";
@@ -50,17 +80,11 @@ if (!atlasDb) {
 }
 const force = process.argv.includes("--force");
 
+// Guard BEFORE opening: populated target refused unless --force (demo
+// rebuilds the live path only when it is missing/empty).
+guardTarget(atlasDb, { allowLive: true, force });
 const config = loadConfig();
 const db = openDb(config);
-
-const existing = dbStats(db);
-const existingRows = (existing.pools ?? 0) + (existing.candles ?? 0) + (existing.signals ?? 0);
-if (existingRows > 0 && !force) {
-  console.error(`Refusing to run: ATLAS_DB=${atlasDb} already holds data (${existingRows} pool/candle/signal rows).`);
-  console.error("Delete the DB first, or pass --force to rebuild in place (upserts are idempotent).");
-  db.close();
-  process.exit(1);
-}
 
 /** Timestamp encoded in a raw-file name prefix, e.g. 2026-12-10T11-52-15-840Z_... */
 function fileTimestamp(name) {
@@ -146,7 +170,8 @@ for (const name of files) {
   const medianDelta = deltas.length ? deltas[Math.floor(deltas.length / 2)] : null;
   const timeframe = medianDelta === 3600 ? "hour" : medianDelta === 86400 ? "day" : null;
   if (!timeframe) { skipped++; continue; }
-  candlesNew += insertCandles(db, rows.map((c) => ({
+  const period = timeframe === "hour" ? 3600 : 86400;
+  candlesNew += insertCandles(db, rows.filter((c) => c.timestamp % period === 0).map((c) => ({
     pool_id: pool.id, timeframe, timestamp: c.timestamp, open: c.open, high: c.high,
     low: c.low, close: c.close, volume: c.volume, source: `geckoterminal/ohlcv/${timeframe}`, ingested_at: utcNow(),
   })));
@@ -166,6 +191,8 @@ for (const timeframe of ["day", "hour"]) {
     const candles = getCandles(db, pool.id, timeframe);
     const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? ORDER BY timestamp ASC").all(pool.id);
     const detected = detectSignals(pool.pool_address, candles, snaps, config, timeframe);
+    retractStaleSignals(db, pool.id, timeframe, new Set(detected.map((d) => d.detectedAt)));
+    recordExcavation(db, pool.id, timeframe, candles.length, detected.length);
     for (const d of detected) {
       insertSignal(db, {
         pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe, detected_at: d.detectedAt,
