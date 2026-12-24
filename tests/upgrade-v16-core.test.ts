@@ -305,7 +305,7 @@ test("v1.6 matches/replay: partial-observed candidate excluded; stored baseline 
 test("v1.6 outcomes: window revision and threshold change recompute via fingerprint", () => {
   const { dir, db } = tempDb();
   try {
-    assert.equal(SCHEMA_VERSION, 5); // v1.6.1 migration 005 (excavation candle fingerprint)
+    assert.equal(SCHEMA_VERSION, 6); // v1.7.0 migration 006 (versioned outcomes)
     const pool = upsertPool(db, { network: "solana", pool_address: "POOL" });
     insertCandles(db, Array.from({ length: 60 }, (_, d) => candle(pool.id, d, d === 30 ? 5000 : d > 30 ? 1200 : 1000)));
     const id = insertSignal(db, {
@@ -331,7 +331,11 @@ test("v1.6 outcomes: window revision and threshold change recompute via fingerpr
     // Threshold config change under the SAME evaluation version recomputes.
     const lax = { ...DEFAULT_CONFIG, survivalMinVolumeUsd: 1, survivalRelativeVolumePct: 0, survivalMinLiquidityUsd: 0 };
     run = evaluatePendingOutcomesDetailed(db, lax, now, "day");
-    assert.deepEqual(run.results.map((r) => r.label), ["SURVIVED", "SURVIVED"]);
+    // Phase 0 ruler: post mean $10 is below the $1000 pre-event baseline,
+    // so lowering the $ floor alone cannot resurrect it — but the
+    // threshold change must still recompute via fingerprint.
+    assert.equal(run.results.length, 2);
+    assert.deepEqual(run.results.map((r) => r.label), ["DEAD_END", "DEAD_END"]);
     assert.equal(evaluatePendingOutcomesDetailed(db, lax, now, "day").results.length, 0);
     // NULL fingerprint (pre-v4 row): recomputed once, then untouched.
     db.prepare("UPDATE outcomes SET input_fingerprint = NULL").run();
@@ -446,7 +450,7 @@ test("v1.6 report/replay: legacy labelled, stored baseline label, corrupt thresh
     const legacyReport = buildFieldReport(db, legacyId, DEFAULT_CONFIG);
     assert.match(legacyReport, /Legacy evidence/);
     assert.match(legacyReport, /legacy evidence — current config, not stored at detection/);
-    assert.match(legacyReport, /7-day baseline/);
+    assert.match(legacyReport, /7 valid prior daily candles/);
     const legacyReplay = replaySignal(db, legacyId, DEFAULT_CONFIG);
     assert.equal(legacyReplay.legacyEvidence, true);
     assert.equal(legacyReplay.thresholdsSource, "legacy-current-config");
@@ -460,8 +464,8 @@ test("v1.6 report/replay: legacy labelled, stored baseline label, corrupt thresh
       engine_version: "x", created_at: utcNow(),
     });
     const storedReport = buildFieldReport(db, storedId, DEFAULT_CONFIG);
-    assert.match(storedReport, /7-day baseline/);
-    assert.ok(!storedReport.includes("14-day baseline"), "baseline label must not come from current config");
+    assert.match(storedReport, /7 valid prior daily candles/);
+    assert.ok(!storedReport.includes("14 valid prior"), "baseline label must not come from current config");
     assert.ok(!storedReport.includes("Legacy evidence"));
     // Corrupt thresholds: parse fails loudly, counted in stats/honesty,
     // never rendered as xx/NaN.

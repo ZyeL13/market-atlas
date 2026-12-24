@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
-import { getCandles, getPoolById, getSignalById, getOutcomes, parseEvidence, snapshotAtOrBefore } from "./db.js";
+import { getCandles, getPoolById, getSignalById, getOutcomes, parseEvidence, pickOutcome, snapshotAtOrBefore } from "./db.js";
 import { computeFeatures } from "./features.js";
 import { detectSignals, finalObservedCandles, matchPatterns, type MatchCandidate } from "./engine.js";
 import { isStoredOutcomeStale } from "./evaluate.js";
@@ -32,7 +32,7 @@ export interface ReplayResult {
   featureAtDetection: ReturnType<typeof computeFeatures>[number] | null;
   thresholds: Record<string, number>;
   matchesAtDetectionTime: ReturnType<typeof matchPatterns>;
-  outcomes: { windowPeriods: number; windowDays: number; label: string; evaluatedAt: string; stale: boolean }[];
+  outcomes: { windowPeriods: number; windowDays: number; label: string; evaluatedAt: string; stale: boolean; evaluationVersion: string }[];
   engineVersion: string;
   notes: string[];
 }
@@ -126,7 +126,7 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
     // the report's historical comparisons.
     const outcomeKnown = (windowPeriods: number): { label: string | null; stale: boolean } => {
       if (other.detected_at + windowPeriods * params.periodSeconds > cutoff) return { label: null, stale: false };
-      const row = getOutcomes(db, other.id).find((o) => o.window_periods === windowPeriods);
+      const row = pickOutcome(getOutcomes(db, other.id), windowPeriods, config.evaluationVersion);
       if (!row) return { label: null, stale: false };
       return { label: row.outcome_label, stale: isStoredOutcomeStale(db, other, row, config) };
     };
@@ -156,6 +156,7 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
   const outcomes = getOutcomes(db, signalId).map((o) => ({
     windowPeriods: o.window_periods, windowDays: o.window_periods, label: o.outcome_label,
     evaluatedAt: o.evaluated_at, stale: isStoredOutcomeStale(db, signal, o, config),
+    evaluationVersion: o.evaluation_version,
   }));
   if (outcomes.some((o) => o.stale)) {
     notes.push("Stored outcome(s) are STALE: their inputs or survival thresholds changed since evaluation — run `atlas evaluate` to recompute before trusting the label(s).");

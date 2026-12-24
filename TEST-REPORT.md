@@ -1,3 +1,25 @@
+# Test Report — Market Atlas legacy-outcome deletion fix (v1.7.1)
+
+Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node scripts/run-tests.mjs` (skipped/todo fail the suite).
+
+## Result: 157 tests, 157 pass, 0 fail, 0 skipped, 0 todo
+
+Root cause: `insertSignal` evidence refresh deleted all outcome versions for a signal (pre-versioning invalidation); first post-v1.7.0 scan excavate wiped legacy rows (7,992 → 4,018), evaluate recreated only 2.0.0. Fix: refresh deletes nothing; current version recomputes via fingerprint. New regression in `tests/phase0.test.ts` (legacy+current coexist through evidence refresh + evaluate, legacy byte-identical, current flips on window revision); v1.5 evidence-integrity assertion updated accordingly. Live: backup `data/backups/market-atlas-20261224T124114Z.db` (integrity ok) first, restored 3,996 `atlas-eval/1.4.0` rows from `market-atlas-20261224T063521Z.db` (0 orphan FKs, integrity ok), total 8,014; evaluate both timeframes + sample re-excavation left legacy stable at 3,996.
+
+---
+
+# Test Report — Market Atlas Phase 0 statistical foundation (v1.7.0)
+
+Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node scripts/run-tests.mjs` (skipped/todo fail the suite).
+
+## Result: 156 tests, 156 pass, 0 fail, 0 skipped, 0 todo
+
+149 pre-existing tests stay green (assertions updated only where Phase 0 deliberately changed semantics: engine/eval/schema version pins, ordinary-control episode clustering replacing unclustered null counts, baseline label wording, threshold-change recompute under the pre-event-baseline ruler, old-version evaluate now adding versioned rows) plus 7 new in `tests/phase0.test.ts`: bent-ruler spike-vs-ordinary same yardstick + floor/liquidity/INCONCLUSIVE, versioned outcomes legacy rows survive 2.0.0 re-evaluation, three-group classification + VLR UNAVAILABLE + min-sample INSUFFICIENT + matched/walk-forward/strata surfaces, compare point-in-time leakage blocked + retrospective flag, matchPatterns >=3 shared + missingness penalty, bootstrap determinism/CI bracket + VLR states, baseline timestamps/span with gaps.
+
+Live verification (2026-12-24 ~13:45 WIB, backup `data/backups/market-atlas-20261224T063521Z.db` integrity ok first): `atlas evaluate` added 3,996 atlas-eval/2.0.0 windows (0 errors, elapsed-missing 0 after), `atlas honesty` produced the Phase 0 group/matched/walk-forward/strata readout quoted in CHANGELOG 1.7.0. Unverified: CLI `--llm` end-to-end with a real key; web dashboard visual check (API tests only); shipped-raw rebuild under v1.7.0 not re-measured (demo script prints exact counts); regime is time-proximity proxy only.
+
+---
+
 # Test Report — Market Atlas validator residual fix (v1.6.1)
 
 Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node scripts/run-tests.mjs` (TAP reporter; skipped/todo counts fail the suite).

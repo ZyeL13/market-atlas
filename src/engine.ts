@@ -18,6 +18,9 @@ export interface SignalEvidence {
   checks: {
     volumeAccelPass: boolean;
     vlrPass: boolean | null; // null = no valid liquidity data, VLR check skipped (not failed)
+    /** Explicit VLR state (Phase 0): PASS/FAIL only when VLR acceleration
+     * was actually computed; otherwise UNAVAILABLE, never implied pass. */
+    vlrState: "PASS" | "FAIL" | "UNAVAILABLE";
     priceChangePass: boolean;
     completenessPass: boolean;
     baselinePass: boolean;
@@ -95,13 +98,11 @@ export function detectSignals(
         minCompleteness: config.minCompleteness,
         minBaselineCandles: params.baselinePeriods,
       },
-      checks: { volumeAccelPass, vlrPass, priceChangePass, completenessPass, baselinePass },
+      checks: { volumeAccelPass, vlrPass, vlrState: vlrPass === null ? "UNAVAILABLE" : vlrPass ? "PASS" : "FAIL", priceChangePass, completenessPass, baselinePass },
       liquidityNote: f.vlr === null
         ? "No liquidity snapshot existed at or before this event, so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated."
         : `VLR ${f.vlr.toFixed(4)} from a liquidity snapshot at or before the event; VLR acceleration ${f.vlrAccel === null ? "n/a (no VLR baseline)" : f.vlrAccel.toFixed(2) + "x"}.`,
-      interpretation: timeframe === "day"
-        ? "Unusual turnover: daily volume was far above its 14-day baseline while the daily price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that."
-        : `Unusual turnover: hourly volume was far above its ${params.baselinePeriods}-hour baseline while the hourly price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.`,
+      interpretation: `Unusual turnover: ${timeframe === "day" ? "daily" : "hourly"} volume was far above its baseline of the nearest ${params.baselinePeriods} valid prior candles (actual span ${f.baselineSpanSeconds !== null && f.baselineSpanSeconds !== undefined ? `${(f.baselineSpanSeconds / params.periodSeconds).toFixed(1)} periods` : "unknown"}; gaps stretch the calendar span, completeness is judged on the calendar window) while the price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.`,
     };
     out.push({
       timeframe,
@@ -143,8 +144,16 @@ export interface PatternMatch {
   outcome14d: string | null;
   outcomes: { windowPeriods: number; label: string | null; stale?: boolean }[];
   timeframe: Timeframe;
+  /** Features present on BOTH sides (Phase 0: >= MIN_SHARED_FEATURES). */
+  sharedFeatures: string[];
+  /** Features missing on exactly one side; each adds a 1-std penalty. */
+  missingFeatures: string[];
   explanation: string;
 }
+
+/** Minimum features present on both sides for a match to be reported.
+ * Below this, similarity is an artifact of missingness, not resemblance. */
+export const MIN_SHARED_FEATURES = 3;
 
 /** Human rendering of a stored outcome label: a stale label is ALWAYS
  * marked, on every surface (compare, replay, report, web) — a bare
@@ -176,8 +185,13 @@ function meanStd(xs: number[]): { mean: number; std: number } {
 
 /**
  * Normalized Euclidean distance over the features present in BOTH vectors.
- * Features missing on either side are excluded from the comparison and named
- * in the explanation — never imputed. Similarity = 1 / (1 + distance).
+ * Phase 0 missingness mechanism: at least MIN_SHARED_FEATURES shared
+ * features are required, and every feature missing on exactly ONE side
+ * adds a 1-standard-deviation penalty term (sq += 1) — under plain
+ * sqrt(sum) a candidate with fewer comparable features had fewer terms
+ * and therefore looked MORE similar. Features missing on both sides are
+ * uninformative for every candidate and are not penalized. Missing values
+ * are never imputed. Similarity = 1 / (1 + distance).
  * The current event and any window overlapping it are excluded by the caller.
  */
 export function matchPatterns(
@@ -210,14 +224,14 @@ export function matchPatterns(
       sq += d * d;
       used += 1;
     }
-    if (used === 0) continue; // no comparable features at all
-    // True normalized Euclidean distance (audit L9): sqrt of the summed
-    // squared scaled diffs. The old sqrt(sq/used) was RMS, which halved
-    // the distance at 4 shared features and inflated similarity vs the
-    // documented formula.
-    const distance = Math.sqrt(sq);
+    if (used < MIN_SHARED_FEATURES) continue; // too little shared evidence to call it a match
+    const missing = keys.filter((k) => (targetVec[k] === null) !== (vec[k] === null));
+    const missingBoth = keys.filter((k) => targetVec[k] === null && vec[k] === null);
+    // True normalized Euclidean distance (audit L9) plus the Phase 0
+    // missingness penalty: one squared std per asymmetrically-missing
+    // feature, so dropping a feature can never shrink the distance.
+    const distance = Math.sqrt(sq + missing.length);
     const similarity = 1 / (1 + distance);
-    const missing = keys.filter((k) => targetVec[k] === null || vec[k] === null);
     scored.push({
       poolAddress: c.poolAddress,
       eventDate: new Date(c.detectedAt * 1000).toISOString().slice(0, 10),
@@ -231,9 +245,12 @@ export function matchPatterns(
         { windowPeriods: 14, label: c.outcome14d },
       ],
       timeframe: c.timeframe ?? "day",
+      sharedFeatures: keys.filter((k) => targetVec[k] !== null && vec[k] !== null),
+      missingFeatures: missing,
       explanation: `Normalized Euclidean distance ${distance.toFixed(3)} over ${used} shared feature(s) ` +
-        `(${keys.filter((k) => !missing.includes(k)).join(", ")}), scaled by the candidate population std. ` +
-        (missing.length ? `Excluded (missing on one side, not imputed): ${missing.join(", ")}. ` : "") +
+        `(${keys.filter((k) => targetVec[k] !== null && vec[k] !== null).join(", ")}), scaled by the candidate population std. ` +
+        (missing.length ? `Missing on one side (not imputed, +1 std penalty each): ${missing.join(", ")}. ` : "") +
+        (missingBoth.length ? `Missing on both sides (uninformative): ${missingBoth.join(", ")}. ` : "") +
         `Similarity = 1/(1+distance) = ${similarity.toFixed(3)}.`,
     });
   }
@@ -264,6 +281,11 @@ export interface OutcomeEvaluation {
      * threshold (survivalRelativeVolumePct % of the event-day volume).
      * Null when the event-day volume is <= 0 (relative rule vacuous). */
     relativeVolumeThresholdUsd: number | null;
+    /** Pre-event baseline mean volume (atlas-eval/2.0.0 ruler); null on
+     * legacy-ruler evaluations that did not supply one. */
+    baselineVolumeUsd: number | null;
+    /** Which survival ruler produced this label. */
+    ruler: "pre-event-baseline" | "legacy-relative-event";
     latestLiquidityUsd: number | null;
     liquidityObservations: number;
     reason: string;
@@ -273,13 +295,18 @@ export interface OutcomeEvaluation {
 /**
  * Explicit rules (see docs/METHODOLOGY.md):
  * - completeness < minCompleteness -> INCONCLUSIVE (missing data is never DEAD_END)
- * - mean volume in window < survivalMinVolumeUsd -> DEAD_END (activity collapsed)
- * - mean volume in window < survivalRelativeVolumePct% of the event-day volume -> DEAD_END
- *   (the absolute floor alone barely discriminates: a pool can "survive" on
- *   $500/day after a $900k event day. The mean must clear BOTH thresholds.)
+ * - atlas-eval/2.0.0 ruler (baselineVolumeUsd supplied): post-event mean
+ *   volume must be >= the PRE-EVENT baseline mean AND >= survivalMinVolumeUsd.
+ *   The legacy ruler (>= survivalRelativeVolumePct% of EVENT volume) was a
+ *   bent ruler: a spike signal had to retain 10% of spike volume while an
+ *   ordinary candle only 10% of ordinary volume, so signal-vs-null lift was
+ *   partly mechanical. The pre-event baseline is the same yardstick for
+ *   signal, ordinary and price-moved-spike observations alike.
+ * - legacy ruler (no baseline supplied, pre-2.0.0 callers/tests only):
+ *   mean >= survivalRelativeVolumePct% of event volume, as before.
  * - liquidity observed in window and latest < survivalMinLiquidityUsd -> DEAD_END
- * - otherwise SURVIVED (on activity + liquidity where observed; a price rise alone never suffices)
- * - liquidity absent entirely -> evaluated on volume only, noted in reason.
+ *   (kept under both rulers; absent liquidity -> volume only, noted).
+ * - otherwise SURVIVED (a price rise alone never suffices).
  */
 export function evaluateOutcome(
   eventTimestamp: number,
@@ -289,6 +316,7 @@ export function evaluateOutcome(
   windowPeriods: number,
   config: AtlasConfig,
   timeframe: Timeframe = "day",
+  opts: { baselineVolumeUsd?: number | null } = {},
 ): OutcomeEvaluation {
   const windowDays = windowPeriods; // legacy name in reason strings / metrics
   const win = windowLabel(timeframe, windowPeriods); // "7d" daily, "24h" hourly
@@ -310,7 +338,9 @@ export function evaluateOutcome(
   const observed = windowCandles.length;
   const completeness = expected > 0 ? Math.min(1, observed / expected) : 0;
   const meanVolume = observed > 0 ? windowCandles.reduce((a, c) => a + c.volume, 0) / observed : null;
-  const relativeThreshold = eventVolume > 0 ? (eventVolume * config.survivalRelativeVolumePct) / 100 : null;
+  const useBaselineRuler = "baselineVolumeUsd" in opts;
+  const baselineVolume = useBaselineRuler ? (opts.baselineVolumeUsd ?? null) : null;
+  const relativeThreshold = !useBaselineRuler && eventVolume > 0 ? (eventVolume * config.survivalRelativeVolumePct) / 100 : null;
   // Latest OBSERVED liquidity: null-liquidity snapshots are not observations.
   const liqObs = snapshotsAfter
     .filter((s) => s.timestamp > eventTimestamp && s.timestamp <= eventTimestamp + windowPeriods * periodSeconds)
@@ -322,9 +352,15 @@ export function evaluateOutcome(
   if (completeness < config.minCompleteness) {
     label = "INCONCLUSIVE";
     reason = `Only ${observed}/${expected} candles observed in the ${win} window (completeness ${(completeness * 100).toFixed(0)}% < ${(config.minCompleteness * 100).toFixed(0)}% required). Missing data is not classified as failure.`;
+  } else if (useBaselineRuler && (baselineVolume === null || !Number.isFinite(baselineVolume) || baselineVolume <= 0)) {
+    label = "INCONCLUSIVE";
+    reason = `No usable pre-event baseline volume, so the atlas-eval/2.0.0 ruler (post-event mean vs pre-event baseline) cannot be applied. Missing baseline is not classified as failure.`;
   } else if (meanVolume !== null && meanVolume < config.survivalMinVolumeUsd) {
     label = "DEAD_END";
     reason = `Mean ${per} volume $${meanVolume.toFixed(2)} over ${win} is below the survival minimum $${config.survivalMinVolumeUsd} — trading activity collapsed after the event.`;
+  } else if (useBaselineRuler && baselineVolume !== null && meanVolume !== null && meanVolume < baselineVolume) {
+    label = "DEAD_END";
+    reason = `Mean ${per} volume $${meanVolume.toFixed(2)} over ${win} fell below the pre-event baseline mean $${baselineVolume.toFixed(2)} (atlas-eval/2.0.0 ruler), even though it cleared the $${config.survivalMinVolumeUsd} absolute floor.`;
   } else if (relativeThreshold !== null && meanVolume !== null && meanVolume < relativeThreshold) {
     label = "DEAD_END";
     reason = `Mean ${per} volume $${meanVolume.toFixed(2)} over ${win} is below ${config.survivalRelativeVolumePct}% of the ${eventPer} volume $${eventVolume.toFixed(2)} ($${relativeThreshold.toFixed(2)}) — activity collapsed relative to the event day, even though it cleared the $${config.survivalMinVolumeUsd} absolute floor.`;
@@ -333,9 +369,11 @@ export function evaluateOutcome(
     reason = `Latest observed liquidity $${latestLiquidity.toFixed(2)} in the ${win} window is below the survival minimum $${config.survivalMinLiquidityUsd}.`;
   } else {
     label = "SURVIVED";
-    const relNote = relativeThreshold !== null
-      ? ` and ${config.survivalRelativeVolumePct}% of the ${eventPer} volume ($${relativeThreshold.toFixed(2)})`
-      : "";
+    const relNote = useBaselineRuler && baselineVolume !== null
+      ? ` and at or above the pre-event baseline mean $${baselineVolume.toFixed(2)} (atlas-eval/2.0.0 ruler)`
+      : relativeThreshold !== null
+        ? ` and ${config.survivalRelativeVolumePct}% of the ${eventPer} volume ($${relativeThreshold.toFixed(2)})`
+        : "";
     reason = latestLiquidity === null
       ? `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote}; no liquidity observations exist in the window, so survival is judged on activity only.`
       : `Mean ${per} volume $${meanVolume?.toFixed(2)} over ${win} stayed above $${config.survivalMinVolumeUsd}${relNote} and latest observed liquidity $${latestLiquidity.toFixed(2)} stayed at or above $${config.survivalMinLiquidityUsd}.`;
@@ -346,6 +384,8 @@ export function evaluateOutcome(
       timeframe, windowPeriods, windowDays, candlesExpected: expected, candlesObserved: observed, completeness,
       meanVolumeUsd: meanVolume, eventVolumeUsd: eventVolume,
       relativeVolumeThresholdUsd: relativeThreshold,
+      baselineVolumeUsd: baselineVolume,
+      ruler: useBaselineRuler ? "pre-event-baseline" : "legacy-relative-event",
       latestLiquidityUsd: latestLiquidity, liquidityObservations: liqObs.length, reason,
     },
   };

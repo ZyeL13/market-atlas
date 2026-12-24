@@ -98,13 +98,18 @@ export function evaluatePendingOutcomesDetailed(
     for (const w of params.evaluationWindowsPeriods) {
       const windowSeconds = w * params.periodSeconds;
       if (nowTs < s.detected_at + windowSeconds) continue; // window not yet elapsed
-      const existing = getOutcomes(db, s.id).find((o) => o.window_periods === w);
+      // Versioned outcomes (schema v6): only the configured version's row
+      // (or a rule-equivalent rename of it) is a candidate for reuse;
+      // legacy-ruler rows stay intact and a new-version row is added.
+      const windowOutcomes = getOutcomes(db, s.id).filter((o) => o.window_periods === w);
+      const existing = windowOutcomes.find((o) => evaluationVersionEquivalent(o.evaluation_version, config, tf));
       const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC")
         .all(s.pool_id, tf, s.detected_at, s.detected_at + windowSeconds) as unknown as CandleRow[];
       const snaps = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
         .all(s.pool_id, s.detected_at, s.detected_at + windowSeconds) as unknown as SnapshotRow[];
       const fingerprintWith = (cfg: AtlasConfig): string => fingerprintOutcomeInputs({
         poolId: s.pool_id, timeframe: tf, detectedAt: s.detected_at, eventVolume: ev.feature.volume,
+        baselineVolume: ev.feature.volumeBaseline,
         windowPeriods: w,
         eventCandle: candles.find((c) => c.timestamp === s.detected_at) ?? null,
         windowCandles: candles.filter((c) => c.timestamp > s.detected_at),
@@ -119,13 +124,14 @@ export function evaluatePendingOutcomesDetailed(
         if (current === existing.input_fingerprint) continue; // inputs unchanged: untouched
       }
       const out = evaluateOutcome(s.detected_at, ev.feature.volume,
-        candles.filter((c) => c.timestamp > s.detected_at), snaps, w, config, tf);
+        candles.filter((c) => c.timestamp > s.detected_at), snaps, w, config, tf,
+        { baselineVolumeUsd: ev.feature.volumeBaseline });
       upsertOutcome(db, {
         signal_id: s.id, evaluation_window_days: w, window_periods: w, evaluated_at: utcNow(),
         outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics),
         evaluation_version: config.evaluationVersion, input_fingerprint: fingerprintWith(config),
       });
-      results.push({ signalId: s.id, timeframe: tf, windowPeriods: w, windowDays: w, label: out.label, reevaluated: existing !== undefined });
+      results.push({ signalId: s.id, timeframe: tf, windowPeriods: w, windowDays: w, label: out.label, reevaluated: windowOutcomes.length > 0 });
     }
    } catch (e) {
      // One corrupt signal never blocks the rest.

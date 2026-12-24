@@ -22,13 +22,13 @@ import { populationStats, formatPopulationStats, honestyReport, formatHonestyRep
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.6.1 (validator residuals V-1..V-6, stale-label surfaces, coverage fingerprint; engine 1.5.0, eval 1.4.0, schema v5)";
+const VERSION = "market-atlas 1.7.0 (Phase 0 statistical foundation: pre-event-baseline ruler, matched controls, cluster bootstrap; engine 1.6.0, eval 2.0.0, schema v6)";
 
-interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; }
+interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; retrospective: boolean; }
 
 function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
   const positional: string[] = [];
-  const flags: Flags = { json: false, replay: false, llm: false, force: false, allowRemote: false, all: false };
+  const flags: Flags = { json: false, replay: false, llm: false, force: false, allowRemote: false, all: false, retrospective: false };
   const intFlag = (name: string, v: string | undefined, lo: number, hi: number): number => {
     if (v === undefined) throw new Error(`${name} requires a value`);
     const n = Number(v);
@@ -43,6 +43,7 @@ function parseFlags(args: string[]): { positional: string[]; flags: Flags } {
     else if (a === "--force") flags.force = true;
     else if (a === "--allow-remote") flags.allowRemote = true;
     else if (a === "--all") flags.all = true;
+    else if (a === "--retrospective") flags.retrospective = true;
     else if (a === "--out") { if (!args[i + 1]) throw new Error("--out requires a file path"); flags.out = args[++i]; }
     else if (a === "--limit") flags.limit = intFlag("--limit", args[++i], 1, 1000);
     else if (a === "--pages") flags.pages = intFlag("--pages", args[++i], 1, 20);
@@ -118,8 +119,8 @@ async function ingestPool(db: DatabaseSync, config: AtlasConfig, client: GeckoTe
 }
 
 /** Build match candidates from stored signals — shared with the web API (see src/matches.ts). */
-function buildCandidatesForCompare(db: DatabaseSync, config: AtlasConfig, excludeSignalId: number, excludePoolId: number, excludeDetectedAt: number) {
-  return buildCandidates(db, config, excludeSignalId, excludePoolId, excludeDetectedAt);
+function buildCandidatesForCompare(db: DatabaseSync, config: AtlasConfig, excludeSignalId: number, excludePoolId: number, excludeDetectedAt: number, retrospective = false) {
+  return buildCandidates(db, config, excludeSignalId, excludePoolId, excludeDetectedAt, undefined, Math.floor(Date.now() / 1000), { retrospective });
 }
 
 
@@ -160,13 +161,13 @@ async function main(): Promise<void> {
       `  scan [--timeframe day|hour]  Discover trending + new pools and ingest candidates\n` +
       `  ingest <pool-address> [--timeframe day|hour]  Fetch historical OHLCV for one pool (default daily)\n` +
       `  excavate <pool-address>|--all [--timeframe day|hour]  Analyze a pool and detect historical signals\n` +
-      `  compare <signal-id>     Show historical pattern matches for a signal\n` +
+      `  compare <signal-id> [--retrospective]  Historical pattern matches (point-in-time by default: candidates detected before the target; --retrospective also includes later events, labelled)\n` +
       `  evaluate [--timeframe day|hour]  Evaluate pending outcomes (default: BOTH timeframes)\n` +
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
       `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
-      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + raw/episode/null survival)\n` +
-      `  honesty                 One-screen honesty readout: coverage, episodes, null baseline, selection bias, limits\n` +
+      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + Phase 0 control-group survival)\n` +
+      `  honesty                 One-screen honesty readout: coverage, VLR states, matched controls, walk-forward, selection bias, limits\n` +
       `  backup [dest-dir]       Consistent SQLite backup (VACUUM INTO + integrity check; default <db-dir>/backups)\n` +
       `  repair [--timeframe day|hour]  Re-fetch OHLCV for pools with frozen partial candles, re-excavate + re-evaluate\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
@@ -283,12 +284,15 @@ async function main(): Promise<void> {
         fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — compare uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
       const evidence = parseEvidence(signal.evidence_json, id) as unknown as { feature: import("./features.js").DayFeatures };
-      const candidates = buildCandidatesForCompare(db, config, id, signal.pool_id, signal.detected_at);
+      const candidates = buildCandidatesForCompare(db, config, id, signal.pool_id, signal.detected_at, flags.retrospective);
       const matches = matchPatterns(evidence.feature, candidates);
+      const modeLabel = flags.retrospective
+        ? "RETROSPECTIVE (includes events detected AFTER the target — not point-in-time evidence)"
+        : "point-in-time (candidates detected before the target only)";
       const human = matches.length === 0
         ? `No comparable historical events found for signal #${id}.`
         : matches.map((m) => `${m.eventDate} · ${m.poolAddress} · similarity ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(signal.timeframe, o.windowPeriods)}: ${formatOutcomeLabel(o.label, o.stale, "unevaluated")}`).join(" · ")}\n    ${m.explanation}`).join("\n");
-      emit(flags, { signalId: id, timeframe: signal.timeframe, matches }, `Historical matches for signal #${id} (${dateStr(signal.detected_at, signal.timeframe)}, ${signal.timeframe}, pool ${pool?.pool_address}):\n${human}`);
+      emit(flags, { signalId: id, timeframe: signal.timeframe, retrospective: flags.retrospective, matches }, `Historical matches for signal #${id} (${dateStr(signal.detected_at, signal.timeframe)}, ${signal.timeframe}, pool ${pool?.pool_address}) — ${modeLabel}:\n${human}`);
       break;
     }
     case "evaluate": {
@@ -389,7 +393,7 @@ async function main(): Promise<void> {
         `Market Atlas status — DB: ${dbPathLabel(config)}\n` +
         Object.entries(stats).map(([k, v]) => `  ${k}: ${v}`).join("\n") +
         `\nBy timeframe:\n  candles: day=${byTimeframe.candles.day}, hour=${byTimeframe.candles.hour}\n  signals: day=${byTimeframe.signals.day}, hour=${byTimeframe.signals.hour}` +
-        `\nSurvival (raw vs episodes vs null baseline):\n` +
+        `\nSurvival (Phase 0 episode groups vs controls, matched lift + cluster CI):\n` +
         shownTfs.flatMap((tf) => formatPopulationStats(population[tf])).map((l) => `  ${l}`).join("\n") +
         `\n${SELECTION_BIAS_NOTE}` +
         `\nLatest signals${flags.timeframe ? ` (${flags.timeframe})` : ""}:\n${latest.length ? latest.map((s) => `  #${s.id} ${s.signal_type} [${s.timeframe}] ${dateStr(s.detected_at, s.timeframe)}`).join("\n") : "  (none)"}`);

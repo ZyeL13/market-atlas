@@ -52,7 +52,7 @@ test("v1.5 candle finalization: partial revises to final; in-progress never fire
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("v1.5 evidence integrity: retract stale, corrupt isolated, evidence change invalidates outcomes", () => {
+test("v1.5 evidence integrity: retract stale, corrupt isolated, evidence change recomputes via fingerprint (v1.7.1: never deletes)", () => {
   const { dir, db } = tempDb();
   try {
     const pool = upsertPool(db, { network: "solana", pool_address: "POOL" });
@@ -68,9 +68,21 @@ test("v1.5 evidence integrity: retract stale, corrupt isolated, evidence change 
     assert.equal(run.errors.length, 1);
     assert.equal(run.errors[0].signalId, corrupt);
     assert.equal(getOutcomes(db, good).length, 2, "valid signal evaluated despite corrupt sibling");
-    // Evidence refresh invalidates outcomes.
+    // Evidence refresh must NOT delete outcomes (v1.7.1): versioned rows
+    // are historical record; the current version recomputes in place via
+    // fingerprint mismatch on the next evaluate.
+    const before = getOutcomes(db, good);
     mk(T0 + 30 * DAY, evidence(6000));
-    assert.equal(getOutcomes(db, good).length, 0);
+    assert.equal(getOutcomes(db, good).length, before.length, "evidence refresh deletes nothing");
+    const rerun = evaluatePendingOutcomesDetailed(db, DEFAULT_CONFIG, T0 + 60 * DAY, "day");
+    assert.ok(rerun.results.some((r) => r.signalId === good), "changed evidence recomputes current version");
+    const after = getOutcomes(db, good);
+    assert.equal(after.length, before.length, "recompute is in place, no row churn");
+    assert.notEqual(
+      after.find((o) => o.window_periods === 7)?.input_fingerprint,
+      before.find((o) => o.window_periods === 7)?.input_fingerprint,
+      "fingerprint restamped for new evidence",
+    );
     // Retraction removes stale + dependents.
     const retracted = retractStaleSignals(db, pool.id, "day", new Set([T0 + 30 * DAY]));
     assert.deepEqual(retracted, [corrupt]);

@@ -127,7 +127,7 @@ test("scripts: rebuild-db-from-raw reproduces a DB from raw files (M-DEMO, synth
       assert.deepEqual({ ...stats }, { pools: 1, candles: 40, snapshots: 1, signals: 1, outcomes: 2 });
       const sig = db.prepare("SELECT detected_at, engine_version FROM signals").get() as unknown as { detected_at: number; engine_version: string };
       assert.equal(sig.detected_at, T0 + 30 * DAY);
-      assert.equal(sig.engine_version, "atlas-engine/1.5.0");
+      assert.equal(sig.engine_version, "atlas-engine/1.6.0");
     } finally { db.close(); }
     const r2 = await runRebuild(env);
     assert.notEqual(r2.code, 0, "rebuilding over a populated DB without --force must refuse");

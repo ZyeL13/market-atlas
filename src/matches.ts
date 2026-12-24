@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { getCandles, getOutcomes, getSignalById, parseEvidence, type SnapshotRow } from "./db.js";
+import { getCandles, getOutcomes, getSignalById, parseEvidence, pickOutcome, type SnapshotRow } from "./db.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
 import { finalObservedCandles, type MatchCandidate } from "./engine.js";
@@ -31,7 +31,12 @@ export function buildCandidates(
   excludeDetectedAt: number,
   timeframe?: Timeframe,
   nowTs: number = Math.floor(Date.now() / 1000),
+  opts: { retrospective?: boolean } = {},
 ): MatchCandidate[] {
+  // Phase 0 temporal-leakage fix: compare is point-in-time by default —
+  // candidates must have been detected strictly BEFORE the target.
+  // Retrospective comparison (including later events) requires the
+  // explicit flag and is labelled as such by callers.
   const target = getSignalById(db, excludeSignalId);
   const tf = parseTimeframe(timeframe ?? target?.timeframe ?? "day", "target timeframe");
   const params = timeframeParams(config, tf);
@@ -42,9 +47,13 @@ export function buildCandidates(
     catch { /* corrupt target evidence: current-config baseline */ }
   }
   const overlapSeconds = targetBaseline * params.periodSeconds;
-  const rows = db.prepare(
-    "SELECT s.*, p.pool_address FROM signals s JOIN pools p ON p.id = s.pool_id WHERE s.id != ? AND s.timeframe = ? ORDER BY s.detected_at ASC",
-  ).all(excludeSignalId, tf) as unknown as (import("./db.js").SignalRow & { pool_address: string })[];
+  const rows = (opts.retrospective
+    ? db.prepare(
+      "SELECT s.*, p.pool_address FROM signals s JOIN pools p ON p.id = s.pool_id WHERE s.id != ? AND s.timeframe = ? ORDER BY s.detected_at ASC",
+    ).all(excludeSignalId, tf)
+    : db.prepare(
+      "SELECT s.*, p.pool_address FROM signals s JOIN pools p ON p.id = s.pool_id WHERE s.id != ? AND s.timeframe = ? AND s.detected_at < ? ORDER BY s.detected_at ASC",
+    ).all(excludeSignalId, tf, excludeDetectedAt)) as unknown as (import("./db.js").SignalRow & { pool_address: string })[];
   const out: MatchCandidate[] = [];
   for (const r of rows) {
     if (r.pool_id === excludePoolId && Math.abs(r.detected_at - excludeDetectedAt) <= overlapSeconds) continue; // exactly one baseline apart still shares baseline candles // overlapping window
@@ -56,12 +65,12 @@ export function buildCandidates(
     const feat = computeFeatures(candles, snaps, targetBaseline, params.periodSeconds).find((f) => f.timestamp === r.detected_at);
     if (!feat) continue;
     const outcomes = getOutcomes(db, r.id);
-    const pick = (w: number): string | null => outcomes.find((o) => o.window_periods === w)?.outcome_label ?? null;
+    const pick = (w: number): string | null => pickOutcome(outcomes, w, config.evaluationVersion)?.outcome_label ?? null;
     // Flag stored outcomes whose input fingerprint went stale (window
     // revision / threshold change) instead of presenting them as current;
     // `atlas evaluate` is the recompute point.
     const stale = (w: number): boolean => {
-      const o = outcomes.find((x) => x.window_periods === w);
+      const o = pickOutcome(outcomes, w, config.evaluationVersion);
       return o ? isStoredOutcomeStale(db, r, o, config) : false;
     };
     const windows = params.evaluationWindowsPeriods;

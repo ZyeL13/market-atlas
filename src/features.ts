@@ -14,6 +14,12 @@ export interface DayFeatures {
   volumeBaseline: number | null; // mean period volume of previous N valid candles
   volumeAccel: number | null; // volume / volumeBaseline
   baselineCount: number; // valid prior candles used
+  /** Actual baseline candle timestamps (Phase 0 contract): baseline is the
+   * nearest N valid prior candles, NOT necessarily N calendar periods;
+   * gaps stretch baselineSpanSeconds. Completeness stays calendar-based. */
+  baselineStartAt?: number | null;
+  baselineEndAt?: number | null;
+  baselineSpanSeconds?: number | null;
   vlr: number | null; // volume / liquidity, only if a snapshot exists at/before this candle
   vlrBaseline: number | null; // mean VLR of previous N valid candles with liquidity
   vlrAccel: number | null;
@@ -106,7 +112,11 @@ export function computeFeatures(
       open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume,
       priceChangePct: priceChangePct(c.open, c.close),
       volatilityPct: Number.isFinite(c.open) && c.open !== 0 && Number.isFinite(c.high) && Number.isFinite(c.low) ? ((c.high - c.low) / c.open) * 100 : null,
-      volumeBaseline, volumeAccel, baselineCount, vlr, vlrBaseline, vlrAccel,
+      volumeBaseline, volumeAccel, baselineCount,
+      baselineStartAt: baselineCount > 0 ? candles[winLo].timestamp : null,
+      baselineEndAt: baselineCount > 0 ? candles[i - 1].timestamp : null,
+      baselineSpanSeconds: baselineCount > 0 ? candles[i - 1].timestamp - candles[winLo].timestamp + periodSeconds : null,
+      vlr, vlrBaseline, vlrAccel,
       completeness: completenessRatio(candles, i, baselinePeriods, periodSeconds),
     });
     volSum += c.volume;

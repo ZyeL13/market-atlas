@@ -97,7 +97,7 @@ test("pattern matching: identical feature vectors score similarity 1; missing fe
   const matches = matchPatterns(target, [cand]);
   assert.equal(matches.length, 1);
   assert.ok(Math.abs(matches[0].similarity - 1) < 1e-9);
-  assert.match(matches[0].explanation, /Excluded \(missing on one side/); // VLR missing on both sides
+  assert.match(matches[0].explanation, /Missing on both sides \(uninformative\)/); // VLR missing on both sides
 });
 
 test("outcomes: missing data is INCONCLUSIVE, never DEAD_END", () => {

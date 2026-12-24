@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG, timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -189,6 +189,37 @@ const MIGRATION_004 = `ALTER TABLE outcomes ADD COLUMN input_fingerprint TEXT;`;
  * migrations/005_excavation_candle_fingerprint.sql. */
 const MIGRATION_005 = `ALTER TABLE excavation_log ADD COLUMN candle_fingerprint TEXT;`;
 
+/** Migration 006 — versioned outcomes (schema v6, v1.7.0 Phase 0): the
+ * outcomes unique key becomes (signal_id, window_periods,
+ * evaluation_version) so re-evaluating under atlas-eval/2.0.0 (pre-event
+ * baseline ruler) ADDS rows instead of silently overwriting the legacy
+ * ruler's outcomes. Old and new labels stay comparable side by side.
+ * Canonical copy in migrations/006_versioned_outcomes.sql. Applied in
+ * openDb when the existing outcomes table lacks the triple unique key. */
+const MIGRATION_006 = `
+PRAGMA foreign_keys = OFF;
+BEGIN IMMEDIATE;
+CREATE TABLE outcomes_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  signal_id INTEGER NOT NULL REFERENCES signals(id),
+  evaluation_window_days INTEGER NOT NULL,
+  window_periods INTEGER NOT NULL,
+  evaluated_at TEXT NOT NULL,
+  outcome_label TEXT NOT NULL,
+  observed_metrics_json TEXT NOT NULL,
+  evaluation_version TEXT NOT NULL,
+  input_fingerprint TEXT,
+  UNIQUE (signal_id, window_periods, evaluation_version)
+);
+INSERT INTO outcomes_new (id, signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version, input_fingerprint)
+  SELECT id, signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version, input_fingerprint FROM outcomes;
+DROP TABLE outcomes;
+ALTER TABLE outcomes_new RENAME TO outcomes;
+CREATE INDEX IF NOT EXISTS idx_outcomes_signal ON outcomes(signal_id);
+COMMIT;
+PRAGMA foreign_keys = ON;
+`;
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -296,6 +327,11 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
   if (!outcomeCols.some((c) => c.name === "input_fingerprint")) db.exec(MIGRATION_004);
   const excavationCols = db.prepare("PRAGMA table_info(excavation_log)").all() as unknown as { name: string }[];
   if (!excavationCols.some((c) => c.name === "candle_fingerprint")) db.exec(MIGRATION_005);
+  const outcomesSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='outcomes'").get() as unknown as { sql: string } | undefined;
+  if (outcomesSql && !/UNIQUE\s*\(\s*signal_id\s*,\s*window_periods\s*,\s*evaluation_version\s*\)/i.test(outcomesSql.sql)) {
+    db.exec(MIGRATION_006);
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
@@ -360,7 +396,7 @@ export function recordExcavation(
 /** Validated evidence parse: corrupt rows fail with a clear, attributable
  * error (callers isolate per-signal) instead of a bare TypeError. */
 export interface ParsedEvidence {
-  feature: { volume: number; volumeBaseline: number | null; volumeAccel: number | null; priceChangePct: number | null; volatilityPct: number | null; vlr: number | null; vlrAccel: number | null; completeness: number; baselineCount: number; timestamp?: number };
+  feature: { volume: number; volumeBaseline: number | null; volumeAccel: number | null; priceChangePct: number | null; volatilityPct: number | null; vlr: number | null; vlrAccel: number | null; completeness: number; baselineCount: number; timestamp?: number; baselineStartAt?: number | null; baselineEndAt?: number | null; baselineSpanSeconds?: number | null };
   /** Absent on legacy rows predating stored thresholds: any threshold
    * shown for those comes from current config, NOT detection time, and
    * must be labelled legacy wherever displayed (derive: !thresholds). */
@@ -397,6 +433,12 @@ export function parseEvidence(json: string, signalId?: number): ParsedEvidence {
       || typeof th.minBaselineCandles !== "number" || !Number.isInteger(th.minBaselineCandles)
       || th.minBaselineCandles < 1) {
       throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: invalid thresholds`);
+    }
+  }
+  for (const k of ["baselineStartAt", "baselineEndAt", "baselineSpanSeconds"] as const) {
+    const v = (f as Record<string, unknown>)[k];
+    if (v !== undefined && !numOrNull(v)) {
+      throw new Error(`corrupt evidence${signalId ? ` for signal #${signalId}` : ""}: invalid ${k}`);
     }
   }
   if (typeof e.liquidityNote !== "string") e.liquidityNote = "";
@@ -554,8 +596,6 @@ export function snapshotAtOrBefore(db: DatabaseSync, poolId: number, ts: number)
  */
 export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id" | "timeframe"> & { timeframe?: Timeframe }): number {
   const timeframe = parseTimeframe(s.timeframe ?? "day", "signal timeframe");
-  const prior = db.prepare("SELECT id, evidence_json FROM signals WHERE pool_id = ? AND signal_type = ? AND timeframe = ? AND detected_at = ?")
-    .get(s.pool_id, s.signal_type, timeframe, s.detected_at) as unknown as { id: number; evidence_json: string } | undefined;
   db.prepare(`INSERT INTO signals
     (pool_id, signal_type, timeframe, detected_at, baseline_value, observed_value, price_change_pct, evidence_json, engine_version, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -568,11 +608,17 @@ export function insertSignal(db: DatabaseSync, s: Omit<SignalRow, "id" | "timefr
     .run(s.pool_id, s.signal_type, timeframe, s.detected_at, s.baseline_value, s.observed_value, s.price_change_pct, s.evidence_json, s.engine_version, s.created_at);
   const row = db.prepare("SELECT id FROM signals WHERE pool_id = ? AND signal_type = ? AND timeframe = ? AND detected_at = ?")
     .get(s.pool_id, s.signal_type, timeframe, s.detected_at) as unknown as { id: number };
-  // Evidence changed => dependent outcomes are stale; delete them so the
-  // next evaluate recomputes from the new evidence (never silently keep).
-  if (prior && prior.evidence_json !== s.evidence_json) {
-    db.prepare("DELETE FROM outcomes WHERE signal_id = ?").run(row.id);
-  }
+  // Evidence refresh NEVER deletes outcomes (v1.7.1 fix). Outcomes are
+  // versioned by evaluation_version (schema v6): legacy-ruler rows are a
+  // historical record and must survive re-excavation untouched. The
+  // current version's row needs no deletion either — its input
+  // fingerprint covers event/baseline volume, so if the refreshed
+  // evidence actually changes outcome inputs, the next evaluate sees
+  // the fingerprint mismatch and recomputes that version's row in
+  // place; if inputs are unchanged, keeping it is correct. (The old
+  // delete-all here wiped every version on the first post-v1.7.0
+  // excavate, because Phase 0 evidence gained baseline-span fields;
+  // evaluate then recreated only atlas-eval/2.0.0 rows.)
   return row.id;
 }
 
@@ -638,6 +684,7 @@ export function listAllSignals(db: DatabaseSync, timeframe?: Timeframe): SignalR
  */
 export function fingerprintOutcomeInputs(args: {
   poolId: number; timeframe: Timeframe; detectedAt: number; eventVolume: number;
+  baselineVolume?: number | null;
   windowPeriods: number; eventCandle: CandleRow | null;
   windowCandles: CandleRow[]; snapshots: SnapshotRow[]; config: AtlasConfig;
 }): string {
@@ -646,10 +693,16 @@ export function fingerprintOutcomeInputs(args: {
     c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.ingested_at,
     isFinalObservedRevision(c.timestamp, timeframe, c.ingested_at),
   ];
+  // atlas-eval/2.x labels depend on the pre-event baseline, so it joins
+  // the fingerprint; legacy-version fingerprints keep the exact v1
+  // canonical form so stored legacy rows do not spuriously go stale.
+  const baselineRuler = /^atlas-eval\/[2-9]\d*\./.test(config.evaluationVersion);
   const canonical = {
-    v: 1,
+    v: baselineRuler ? 2 : 1,
     poolId: args.poolId, timeframe, detectedAt: args.detectedAt,
-    eventVolume: args.eventVolume, windowPeriods: args.windowPeriods,
+    eventVolume: args.eventVolume,
+    ...(baselineRuler ? { baselineVolume: args.baselineVolume ?? null, ruler: "pre-event-baseline" } : {}),
+    windowPeriods: args.windowPeriods,
     evaluationWindowsPeriods: timeframeParams(config, timeframe).evaluationWindowsPeriods,
     evaluationVersion: config.evaluationVersion,
     thresholds: {
@@ -673,8 +726,12 @@ export function computeOutcomeFingerprint(
   db: DatabaseSync, signal: SignalRow, windowPeriods: number, config: AtlasConfig,
 ): string | null {
   let eventVolume: number;
-  try { eventVolume = parseEvidence(signal.evidence_json, signal.id).feature.volume; }
-  catch { return null; }
+  let baselineVolume: number | null;
+  try {
+    const f = parseEvidence(signal.evidence_json, signal.id).feature;
+    eventVolume = f.volume;
+    baselineVolume = f.volumeBaseline;
+  } catch { return null; }
   const tf = parseTimeframe(signal.timeframe, "signal timeframe");
   const windowEnd = signal.detected_at + windowPeriods * PERIOD_SECONDS[tf];
   const candles = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC")
@@ -682,7 +739,7 @@ export function computeOutcomeFingerprint(
   const snapshots = db.prepare("SELECT * FROM snapshots WHERE pool_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp ASC")
     .all(signal.pool_id, signal.detected_at, windowEnd) as unknown as SnapshotRow[];
   return fingerprintOutcomeInputs({
-    poolId: signal.pool_id, timeframe: tf, detectedAt: signal.detected_at, eventVolume,
+    poolId: signal.pool_id, timeframe: tf, detectedAt: signal.detected_at, eventVolume, baselineVolume,
     windowPeriods,
     eventCandle: candles.find((c) => c.timestamp === signal.detected_at) ?? null,
     windowCandles: candles.filter((c) => c.timestamp > signal.detected_at),
@@ -710,7 +767,7 @@ export function upsertOutcome(
   }
   const r = db.prepare(`INSERT INTO outcomes (signal_id, evaluation_window_days, window_periods, evaluated_at, outcome_label, observed_metrics_json, evaluation_version, input_fingerprint)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(signal_id, window_periods) DO UPDATE SET
+    ON CONFLICT(signal_id, window_periods, evaluation_version) DO UPDATE SET
       evaluation_window_days = excluded.evaluation_window_days,
       evaluated_at = excluded.evaluated_at, outcome_label = excluded.outcome_label,
       observed_metrics_json = excluded.observed_metrics_json, evaluation_version = excluded.evaluation_version,
@@ -720,7 +777,20 @@ export function upsertOutcome(
 }
 
 export function getOutcomes(db: DatabaseSync, signalId: number): OutcomeRow[] {
-  return db.prepare("SELECT * FROM outcomes WHERE signal_id = ? ORDER BY window_periods ASC").all(signalId) as unknown as OutcomeRow[];
+  return db.prepare("SELECT * FROM outcomes WHERE signal_id = ? ORDER BY window_periods ASC, evaluated_at ASC, id ASC").all(signalId) as unknown as OutcomeRow[];
+}
+
+/** The outcome to display for one window: the configured evaluation
+ * version's row when present, otherwise the most recently evaluated row
+ * (labelled by its own version wherever shown). Never silently mixes
+ * rulers within one window. */
+export function pickOutcome(outcomes: OutcomeRow[], windowPeriods: number, evaluationVersion?: string): OutcomeRow | undefined {
+  const rows = outcomes.filter((o) => o.window_periods === windowPeriods);
+  if (evaluationVersion) {
+    const exact = rows.find((o) => o.evaluation_version === evaluationVersion);
+    if (exact) return exact;
+  }
+  return rows[rows.length - 1];
 }
 
 export function storeRaw(db: DatabaseSync, kind: string, poolAddress: string | null, url: string, body: string): void {

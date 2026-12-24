@@ -68,8 +68,9 @@ export interface AtlasConfig {
   priceChangeCapPct: number;
   survivalMinLiquidityUsd: number;
   survivalMinVolumeUsd: number;
-  /** Mean daily volume over the evaluation window must also be >= this % of
-   * the event-day volume (relative survival rule, atlas-eval/1.1.0). */
+  /** LEGACY (atlas-eval <=1.4.0): mean volume >= this % of event volume.
+   * Retained so old outcomes/configs remain interpretable; atlas-eval/2.0.0
+   * survival compares post-event mean to the PRE-EVENT baseline instead. */
   survivalRelativeVolumePct: number;
   /** Legacy daily alias of timeframes.day.evaluationWindowsPeriods (kept in sync; validated). */
   evaluationWindowsDays: number[];
@@ -109,8 +110,8 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.5.0",
-  evaluationVersion: "atlas-eval/1.4.0",
+  engineVersion: "atlas-engine/1.6.0",
+  evaluationVersion: "atlas-eval/2.0.0",
   dbBusyTimeoutMs: 5000,
 };
 

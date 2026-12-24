@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, windowLabel } from "./timeframe.js";
 import { getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
-import { formatOutcomeLabel, patternStats } from "./engine.js";
+import { formatOutcomeLabel } from "./engine.js";
 import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
@@ -28,7 +28,6 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   const thrNote = legacy ? "; legacy evidence — current config, not stored at detection" : "";
   const replay = replaySignal(db, signalId, config);
   const outcomes = getOutcomes(db, signalId);
-  const stats = patternStats(outcomes.map((o) => o.outcome_label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
   const f = evidence.feature;
   const tf = parseTimeframe(signal.timeframe, "signal timeframe");
   const params = timeframeParams(config, tf);
@@ -37,7 +36,14 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   // legacy rows the stored baselineCount), not current config.
   const baselinePeriodsLabel = evidence.thresholds?.minBaselineCandles
     ?? (f.baselineCount > 0 ? f.baselineCount : thr.minBaselineCandles);
-  const baselineLabel = tf === "day" ? `${baselinePeriodsLabel}-day` : `${baselinePeriodsLabel}-hour`;
+  // Phase 0 baseline contract: nearest N valid prior candles, labelled
+  // as such — never "14-day" when gaps stretched the calendar span.
+  const baselineLabel = `${baselinePeriodsLabel} valid prior ${tf === "day" ? "daily" : "hourly"} candles`;
+  const baselineSpanNote = f.baselineStartAt && f.baselineEndAt
+    ? ` (actual baseline candles ${new Date(f.baselineStartAt * 1000).toISOString().slice(0, 16).replace("T", " ")} to ${new Date(f.baselineEndAt * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC, span ${((f.baselineSpanSeconds ?? 0) / params.periodSeconds).toFixed(1)} periods)`
+    : " (baseline timestamps not stored in this legacy evidence)";
+  const checks = (evidence as { checks?: { vlrState?: string; vlrPass?: boolean | null } }).checks;
+  const vlrState = checks?.vlrState ?? (f.vlrAccel === null ? "UNAVAILABLE" : (checks?.vlrPass ? "PASS" : "FAIL"));
   const date = tf === "day"
     ? new Date(signal.detected_at * 1000).toISOString().slice(0, 10)
     : new Date(signal.detected_at * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -57,12 +63,12 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("## 2. What Was Observed");
   lines.push("");
   lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} volume: $${f.volume.toFixed(2)}`);
-  lines.push(`- ${baselineLabel} rolling volume baseline (prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)`);
+  lines.push(`- Rolling volume baseline (nearest ${baselineLabel}, prior observations only): $${fmt(f.volumeBaseline)} (${f.baselineCount} candles)${baselineSpanNote}`);
   lines.push(`- Volume acceleration: ${fmtX(f.volumeAccel)} (threshold at detection: ${thr.volumeAccelMultiplier}x${thrNote})`);
   lines.push(`- ${tf === "day" ? "Daily" : "Hourly"} price change: ${fmt(f.priceChangePct)}% (threshold at detection: |change| < ${thr.priceChangeCapPct}%${thrNote})`);
   lines.push(`- Volatility (high-low)/open: ${fmt(f.volatilityPct)}%`);
   lines.push(`- VLR (volume/liquidity): ${fmt(f.vlr, 4)}${f.vlr === null ? " — no liquidity snapshot existed at or before the event" : ""}`);
-  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold at detection: ${thr.vlrMultiplier}x, only when liquidity data exists${thrNote})`);
+  lines.push(`- VLR acceleration: ${fmtX(f.vlrAccel)} (threshold at detection: ${thr.vlrMultiplier}x, only when liquidity data exists${thrNote}); VLR state: ${vlrState}`);
   lines.push(`- Data completeness: ${(f.completeness * 100).toFixed(0)}% (threshold at detection: ${(thr.minCompleteness * 100).toFixed(0)}%${thrNote})`);
   lines.push(`- ${evidence.liquidityNote}`);
   lines.push("");
@@ -88,13 +94,16 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
       // Flag outcomes whose input fingerprint no longer matches current
       // inputs/config instead of presenting the stale label as current.
       const stale = isStoredOutcomeStale(db, signal, o, config);
-      lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}**${stale ? " (STALE — inputs/thresholds changed since evaluation; run `atlas evaluate` to recompute)" : ""} — ${reason}`);
+      const versionNote = o.evaluation_version === config.evaluationVersion
+        ? o.evaluation_version
+        : `${o.evaluation_version} (legacy ruler, kept for comparison; current is ${config.evaluationVersion})`;
+      lines.push(`- ${windowLabel(tf, o.window_periods)} window [${versionNote}]: **${o.outcome_label}**${stale && o.evaluation_version === config.evaluationVersion ? " (STALE — inputs/thresholds changed since evaluation; run `atlas evaluate` to recompute)" : ""} — ${reason}`);
     }
     lines.push("");
     lines.push("Each window above is one observation of THIS signal; windows are not pooled into a survival rate (that would mix horizons). Population rates below are the defensible aggregate.");
   }
   lines.push("");
-  lines.push(`Population context (${tf}, all stored signals — raw vs episodes vs null baseline, both recomputed under current config rules):`);
+  lines.push(`Population context (${tf}, episode-clustered signal vs ordinary and price-moved-spike controls, matched lift with pool-cluster bootstrap CI, recomputed under ${config.evaluationVersion}):`);
   for (const l of formatPopulationStats(timeframePopulationStats(db, config, tf, Math.floor(Date.now() / 1000)))) lines.push(`- ${l}`);
   lines.push("");
   lines.push("## 5. Evidence Supporting the Finding");

@@ -63,8 +63,10 @@ test("evaluate: an outcome stored under an OLD version is recomputed under the c
   const dbPath = join(dir, "test.db");
   const db = openDb({ ...DEFAULT_CONFIG, dbPath });
   try {
-    // Event day $100k, post-event mean $2k: SURVIVED under the absolute-only
-    // 1.0.0 rule, DEAD_END under the 1.1.0 relative rule (2% < 10%).
+    // Event day $100k, baseline $1k, post-event mean $2k: SURVIVED under
+    // the absolute-only 1.0.0 rule and under the Phase 0 pre-event-
+    // baseline ruler (2.0.0); it was DEAD_END only under the bent
+    // 1.1.0-1.4.0 relative-to-event ruler.
     const pool = upsertPool(db, { network: "solana", pool_address: "POOL", base_token_symbol: "X", quote_token_symbol: "SOL" });
     const rows: Omit<CandleRow, "id">[] = Array.from({ length: 60 }, (_, d) => {
       const spike = d === 30;
@@ -83,10 +85,11 @@ test("evaluate: an outcome stored under an OLD version is recomputed under the c
     const results = evaluatePendingOutcomes(db, DEFAULT_CONFIG, eventTs + 15 * DAY);
     assert.equal(results.length, 2);
     assert.ok(results.every((r) => r.reevaluated), "both windows were re-evaluated");
-    assert.ok(results.every((r) => r.label === "DEAD_END"), "relative rule flips both windows to DEAD_END");
+    assert.ok(results.every((r) => r.label === "SURVIVED"), "pre-event-baseline ruler: post $2k >= baseline $1k");
     const stored = getOutcomes(db, id);
-    assert.ok(stored.every((o) => o.outcome_label === "DEAD_END"));
-    assert.ok(stored.every((o) => o.evaluation_version === DEFAULT_CONFIG.evaluationVersion));
+    // Versioned outcomes: legacy 1.0.0 rows kept, 2.0.0 rows added.
+    assert.equal(stored.filter((o) => o.evaluation_version === "atlas-eval/1.0.0").length, 2);
+    assert.equal(stored.filter((o) => o.evaluation_version === DEFAULT_CONFIG.evaluationVersion).length, 2);
     // Second run: now current-version, nothing to do.
     assert.equal(evaluatePendingOutcomes(db, DEFAULT_CONFIG, eventTs + 15 * DAY).length, 0);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }

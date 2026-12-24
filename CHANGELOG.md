@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.7.1 — 2026-12-24 (legacy-outcome deletion fix + restore)
+
+Engine `atlas-engine/1.6.0`, eval `atlas-eval/2.0.0`, schema v6 — all unchanged. Not yet pushed.
+
+- **Root cause**: `insertSignal` (re-excavation evidence refresh) deleted ALL outcome rows for a signal whenever its evidence JSON changed — a pre-versioning invalidation mechanism. Phase 0 evidence gained baseline-span fields, so the first scan-cron excavate after v1.7.0 refreshed every signal's evidence and wiped every outcome version; evaluate then recreated only `atlas-eval/2.0.0` rows (live total 7,992 → 4,018, legacy `atlas-eval/1.4.0` rows gone). Evaluate itself never deleted other-version rows.
+- **Fix**: evidence refresh deletes nothing. Legacy-ruler rows are historical record, preserved untouched; the current version's row recomputes in place via input-fingerprint mismatch (fingerprint covers event/baseline volume) when refreshed evidence actually changes outcome inputs. `retractStaleSignals` still removes outcomes with their retracted signal (legitimate: the signal no longer exists).
+- **Restore (live, 2026-12-24 ~19:41 WIB)**: backup first (`data/backups/market-atlas-20261224T124114Z.db`, integrity ok); merged 3,996 legacy `atlas-eval/1.4.0` rows back from pre-Phase-0 backup `market-atlas-20261224T063521Z.db` (dedupe on signal+window+version, 0 orphan signal FKs, integrity_check ok, foreign_key_check clean). Live total 8,014 (3,996 legacy + 4,018 current; the +22 over the pre-incident 7,992 are current-version windows elapsed since). Re-ran evaluate both timeframes + sample re-excavation: legacy count stable at 3,996.
+- **Tests: 157/157 pass, 0 skipped** (+1 regression: legacy+current coexist through evidence refresh and evaluate, legacy byte-identical, current flips on window revision; v1.5 evidence-integrity assertion updated from delete-on-refresh to fingerprint recompute).
+
+## 1.7.0 — 2026-12-24 (Phase 0 statistical foundation)
+
+Engine `atlas-engine/1.6.0`, eval `atlas-eval/2.0.0`, schema v6 (versioned outcomes). Detection thresholds untouched; survival ruler changed deliberately. Not yet pushed. v1.6.1 re-audit residuals (validator family) accepted/recorded, not fixed, per user decision.
+
+- **Bent-ruler fix**: survival is now post-event mean volume >= PRE-EVENT baseline mean AND >= $500 floor (liquidity rule kept; INCONCLUSIVE preserved). Legacy ruler (mean >= 10% of event volume) gave ordinary candles a far easier bar than spike signals. Outcomes are versioned (migration 006, unique signal+window+evaluation_version): legacy rows stay stored/comparable, 2.0.0 rows are added, never silently overwritten.
+- **Mandatory controls**: signal vs ordinary non-signal vs price-moved spikes (accel >= threshold, |price| >= cap, VLR not FAIL), all episode-clustered, same ruler/pools/windows. Price-moved control tests whether price-stillness adds anything beyond the volume spike.
+- **Matched controls + cluster CI**: same pool, <=30d, same liquidity/pool-age band where known, min separation = longest evaluation window (no outcome-window overlap with the signal), without replacement, match rate/unmatched reported. Lift CI = pool-cluster bootstrap, 2000 reps, seed 20261224, deterministic. Minimum-sample policy: <30 conclusive episodes/side or <10 pools = INSUFFICIENT, CI withheld, do not headline.
+- **Walk-forward + strata**: median signal-episode date split, train/validation lifts; signal strata by VLR state (PASS/FAIL/UNAVAILABLE explicit), liquidity band, pool-age band.
+- **Temporal leakage**: `compare` candidates detected strictly before target by default; `--retrospective` includes later events and is labelled. `matchPatterns` requires >=3 shared features; asymmetrically-missing features add a 1-std penalty so missingness cannot look like similarity.
+- **Baseline contract**: baseline = nearest N valid prior candles; evidence stores actual baseline start/end/span; labels say "N valid prior candles", completeness stays calendar-based.
+- **Live (2026-12-24 ~13:45 WIB)**: backup first (integrity ok); evaluate added 3,996 atlas-eval/2.0.0 outcome windows, elapsed-missing 0. Counts: 177 pools, 78,107 candles, 2,083 signals (141 day/105 eps, 1,942 hour/460 eps), VLR PASS=147 FAIL=0 UNAVAILABLE=1,936. Episode survival signal vs ordinary vs price-moved: day 7d 78.0/46.2/81.9, day 14d 78.1/35.9/76.8, hour 24h 49.8/36.8/62.1, hour 72h 48.2/30.9/57.4. Lift vs ordinary positive (day CI excludes 0; hour 24h CI includes 0, 72h excludes 0). **Lift vs price-moved spikes is not positive**: day -3.9/+1.4pp (CI includes 0), hour -12.3/-9.2pp (CI excludes 0), matched also negative hourly. Price-stillness has no demonstrated value beyond the volume spike itself.
+- **Tests: 156/156 pass, 0 skipped** (149 + 7 Phase 0; legacy assertions updated for ruler/clustering/version semantics with reasons in-test).
+
 ## 1.6.1 — 2026-12-24 (validator residuals V-1..V-6 + LOWs, mechanism level)
 
 Engine `atlas-engine/1.5.0`, eval `atlas-eval/1.4.0` (unchanged — detection/evaluation rules untouched), schema v5 (excavation candle fingerprint), prompt `llm-field-report/1.1`. Thresholds untouched. Not yet pushed.

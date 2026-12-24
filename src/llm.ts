@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AtlasConfig } from "./config.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
-import { getOutcomes, getPoolById, getSignalById, parseEvidence, utcNow } from "./db.js";
+import { getOutcomes, getPoolById, getSignalById, parseEvidence, pickOutcome, utcNow } from "./db.js";
 import { sanitizeProviderString, sanitizeProviderAddress } from "./gecko.js";
 import { assertSafeBaseUrl } from "./config.js";
 import { patternStats, WILSON_Z } from "./engine.js";
@@ -82,7 +82,12 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
   const pool = getPoolById(db, signal.pool_id);
   const evidence = parseEvidence(signal.evidence_json, signalId);
   const replay = replaySignal(db, signalId, config);
-  const outcomes = getOutcomes(db, signalId);
+  const allOutcomes = getOutcomes(db, signalId);
+  // One row per window: the configured evaluation version's ruler.
+  // Legacy-ruler rows stay in the DB for comparison, not in the payload.
+  const outcomes = [...new Set(allOutcomes.map((o) => o.window_periods))]
+    .map((w) => pickOutcome(allOutcomes, w, config.evaluationVersion))
+    .filter((o): o is NonNullable<typeof o> => o !== undefined);
   const stats = patternStats(outcomes.map((o) => o.outcome_label as "SURVIVED" | "DEAD_END" | "INCONCLUSIVE"));
   const f = evidence.feature;
   const tf = parseTimeframe(signal.timeframe, "signal timeframe");
@@ -147,7 +152,7 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
       "Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event.",
       "A high historical survival rate is not a prediction guarantee; sample sizes are small and the market regime may differ.",
       "Selection bias: pools enter from trending/new lists, so survival here is conditional on a pool being discovered — pools that died before trending are never observed.",
-      `Survival requires mean ${tf === "day" ? "daily" : "hourly"} volume over the evaluation window to clear BOTH the absolute $${config.survivalMinVolumeUsd} floor AND ${config.survivalRelativeVolumePct}% of the event-${tf} volume, plus $${config.survivalMinLiquidityUsd} latest observed liquidity where observed.`,
+      `Survival (${config.evaluationVersion}) requires mean ${tf === "day" ? "daily" : "hourly"} volume over the evaluation window to be at or above BOTH the absolute $${config.survivalMinVolumeUsd} floor AND the pre-event baseline mean volume, plus $${config.survivalMinLiquidityUsd} latest observed liquidity where observed.`,
       tf === "day"
         ? "Daily resolution only; intraday structure is invisible."
         : "Hourly resolution; structure inside one hour is invisible, and hourly history is capped at about 1000 candles per pool.",
