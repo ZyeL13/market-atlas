@@ -14,8 +14,8 @@
     "build": "tsc -p tsconfig.json",
     "demo": "bash scripts/demo.sh",
     "start": "node dist/src/cli.js",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node scripts/run-tests.mjs"
   },
   "type": "module",
-  "version": "1.6.0"
+  "version": "1.6.1"
 }

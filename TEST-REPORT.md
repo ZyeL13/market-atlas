@@ -1,3 +1,15 @@
+# Test Report — Market Atlas validator residual fix (v1.6.1)
+
+Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node scripts/run-tests.mjs` (TAP reporter; skipped/todo counts fail the suite).
+
+## Result: 149 tests, 149 pass, 0 fail, 0 skipped, 0 todo
+
+130 pre-existing tests stay green (schema-version asserts updated 4→5 for migration 005) plus 19 new: `tests/upgrade-v161-llm.test.ts` (9: V-1 headings, V-2 non-Latin fail-closed, V-3 payload seeding incl. poisoned stored prose + structured thresholds, V-4 percent roles, V-5 double/twice/triple, V-6 threshold syntax, LOW prediction/year-less/honest narration, novel siblings, L-8 salad anchors), `tests/upgrade-v161-low-a.test.ts` (4: stale label on compare/replay/report/web + JSON, monotonic revision both classes, coverage fingerprint stale/fresh, schema v5 migration), `tests/upgrade-v161-low-b.test.ts` (6: rebuild filename calendar/future, manifest hash tamper/legacy/symlink, run-tests runner-count gate).
+
+Coordinator novel-sibling probes (31 cases beyond the suite): leaks found and fixed before ship — colon-label symbol strip ("## Evidence: scoop up 5x"), mixed-role percent noun phrase ("95% confidence survival rate"), "volume rose 3x threshold", fraction-of-baseline, vulgar-fraction slash (NFKC U+2044). Two probe cases accepted as true statements, not leaks: nearest-role completeness percent ("Survival completeness was 80%") and a heading percent tracing to its role ("100% survival"). Unverified: CLI `--llm` end-to-end with a real key (never expose key; validator allowlist-strict, fallback is safe failure); web dashboard visual check (API tests only); live boundary-crossing fetch (stub-verified); shipped-raw rebuild under v1.6.1 not re-measured (outcome count is time-dependent, script prints exact counts).
+
+---
+
 # Test Report — Market Atlas residual fix (v1.6.0)
 
 Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node --test dist/tests/*.test.js`.

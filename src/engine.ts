@@ -146,6 +146,17 @@ export interface PatternMatch {
   explanation: string;
 }
 
+/** Human rendering of a stored outcome label: a stale label is ALWAYS
+ * marked, on every surface (compare, replay, report, web) — a bare
+ * SURVIVED whose inputs were revised since evaluation reads as current
+ * fact. The marker attaches only when a label is actually shown; a
+ * null label renders the caller's fallback ("unevaluated", "not yet
+ * known") unmarked, since there is no stored label to distrust. */
+export function formatOutcomeLabel(label: string | null, stale: boolean | undefined, fallback: string): string {
+  if (label === null) return fallback;
+  return stale ? `${label} (STALE)` : label;
+}
+
 function featureVector(f: DayFeatures): Record<string, number | null> {
   const fin = (v: number | null): number | null => (v !== null && Number.isFinite(v) ? v : null);
   const log = (v: number | null): number | null => { const x = fin(v); return x === null || x <= 0 ? null : Math.log10(Math.max(x, 1e-6)); };

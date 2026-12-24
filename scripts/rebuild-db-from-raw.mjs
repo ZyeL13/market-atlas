@@ -17,7 +17,8 @@
  * - Snapshots: one per successful pool-detail file, timestamped AND
  *   ingested_at-stamped from the filename's ISO prefix (the fetch time;
  *   clone-independent, file mtimes are not preserved by git). A pool file
- *   whose filename carries no parseable fetch timestamp contributes its
+ *   whose filename carries no valid, non-future fetch timestamp (absent,
+ *   not a real calendar instant, or future-dated) contributes its
  *   pool but NO snapshot: an observation of unknown time must not be
  *   stamped "now" and laundered into point-in-time evidence. Error bodies
  *   (429s, `{status: ...}`) are skipped and counted.
@@ -28,8 +29,9 @@
  *   timestamp from its filename — NEVER the rebuild clock — so a candle
  *   only ever fetched mid-period stays partial-observed and can never
  *   fire a signal or enter an outcome window as final. If the filename
- *   timestamp is unparseable, each candle is stamped at its own period
- *   start (before period end: partial-observed, never final). Revisions
+ *   timestamp is absent/invalid/future-dated, each candle is stamped at
+ *   its own period start (before period end: partial-observed, never
+ *   final). Revisions
  *   follow the live upsert rule: a partial-observed revision never
  *   overwrites a final-observed row.
  * - Signals: detection runs daily first, then hourly, per pool in
@@ -106,14 +108,31 @@ const config = loadConfig();
 const db = openDb(config);
 
 /** Fetch timestamp encoded in a raw-file name prefix, e.g.
- * 2026-12-10T11-52-15-840Z_... Null when absent/invalid (provenance
- * unknown — callers must stamp conservatively, never with the clock). */
+ * 2026-12-10T11-52-15-840Z_... Null when absent, not a real calendar
+ * instant, or future-dated (provenance unknown/untrusted — callers must
+ * stamp conservatively, never with the clock).
+ *
+ * Components are round-tripped through Date.UTC: Date parsing silently
+ * rolls invalid values over (2026-02-31 -> Mar 3, T24-00 -> next day,
+ * month 13 -> next year, day 00 -> previous month), and a rolled-over
+ * stamp can land after a candle's period end, laundering a partial
+ * observation into a final one. A future fetch time (beyond the same
+ * 300s clock skew allowed for future candles) is likewise impossible
+ * provenance: a 2099 filename must not make every candle "final". */
+const FUTURE_FETCH_SKEW_MS = 300_000; // matches FUTURE_CANDLE_SKEW_SECONDS
 function fileTimestamp(name) {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
   if (!m) return null;
-  const [, y, mo, d, h, mi, s, ms] = m;
-  const t = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z`).getTime();
-  return Number.isFinite(t) ? Math.floor(t / 1000) : null;
+  const [y, mo, d, h, mi, s, ms] = m.slice(1).map(Number);
+  const t = Date.UTC(y, mo - 1, d, h, mi, s, ms);
+  const dt = new Date(t);
+  if (
+    dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d ||
+    dt.getUTCHours() !== h || dt.getUTCMinutes() !== mi || dt.getUTCSeconds() !== s ||
+    dt.getUTCMilliseconds() !== ms
+  ) return null; // rolled over: not a real calendar instant
+  if (t > Date.now() + FUTURE_FETCH_SKEW_MS) return null; // future fetch: untrusted
+  return Math.floor(t / 1000);
 }
 
 const rawDir = resolve(process.cwd(), config.rawDir);
@@ -160,7 +179,7 @@ for (const name of files) {
   if (info.baseTokenAddress) byMint.set(info.baseTokenAddress, pool);
   // One snapshot per successful pool-detail fetch, as live ingestion
   // records — stamped with the file's fetch time for BOTH the observation
-  // timestamp and ingested_at. No parseable fetch time = no snapshot
+  // timestamp and ingested_at. No valid fetch time = no snapshot
   // (unknown provenance is never stamped with the rebuild clock).
   const ts = fileTimestamp(name);
   if (ts !== null && (info.reserveUsd !== null || info.volume24hUsd !== null || info.priceUsd !== null)) {
@@ -197,7 +216,7 @@ for (const name of files) {
   if (!timeframe) { skipped++; continue; }
   const period = timeframe === "hour" ? 3600 : 86400;
   // Provenance: ingested_at = the raw file's fetch timestamp, never the
-  // rebuild clock. Unparseable filename: stamp each candle at its period
+  // rebuild clock. Invalid/future filename: stamp each candle at its period
   // start so it is partial-observed and can never be treated as final.
   const fetchTs = fileTimestamp(name);
   candlesNew += insertCandles(db, rows.filter((c) => c.timestamp % period === 0).map((c) => ({

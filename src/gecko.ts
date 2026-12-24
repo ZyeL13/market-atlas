@@ -1,4 +1,5 @@
-import { writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { writeFileSync, readFileSync, mkdirSync, rmSync, lstatSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { resolve, join, basename } from "node:path";
 import type { AtlasConfig } from "./config.js";
 import type { DatabaseSync } from "node:sqlite";
@@ -13,40 +14,98 @@ export const MAX_RAW_RESPONSES = 1000; // newest raw_responses rows kept
 /** Manifest of raw files THIS process family created (audit M-11). Pruning
  * may only ever delete files listed here — a filename pattern is not proof
  * of ownership: shipped history and foreign files that happen to match the
- * pattern must survive. The manifest lives in rawDir next to the files. */
+ * pattern must survive. The manifest lives in rawDir next to the files.
+ *
+ * v1.6.1: a manifest listing alone is not proof either — the manifest is a
+ * plain file in the same directory, so anyone who can plant a foreign file
+ * can also list it. Each entry therefore records the SHA-256 of the file's
+ * content at creation time, and pruning deletes an entry only if the file
+ * currently at that name is a regular file whose content still hashes to
+ * the recorded value. Legacy entries (plain name strings, pre-v1.6.1) carry
+ * no hash and are untrusted: they are inert (never deleted) and are dropped
+ * on the next manifest rewrite, so pre-v1.6.1 files simply become
+ * unprunable history, like shipped files. */
 export const RAW_MANIFEST_NAME = ".atlas-raw-manifest.json";
 const RAW_FILE_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(trending_pools|new_pools|ohlcv_day|ohlcv_hour|pool)_[a-z0-9]{6}\.json$/;
 
-/** Read the raw-file manifest; a missing/corrupt manifest means "we own
- * nothing" (fail closed: delete nothing), never "delete by pattern". */
-export function readRawManifest(dir: string): string[] {
+/** One manifest entry: a raw file we created + hash of its content then. */
+export interface RawManifestEntry {
+  name: string;
+  sha256: string;
+}
+
+/** SHA-256 of the regular file at dir/name, or null if it is missing, not a
+ * regular file (symlinks are never followed: lstat, so a link planted at a
+ * recorded name cannot bless its target), or unreadable. */
+function hashRawFile(dir: string, name: string): string | null {
+  try {
+    if (!lstatSync(join(dir, name)).isFile()) return null;
+    return createHash("sha256").update(readFileSync(join(dir, name))).digest("hex");
+  } catch { return null; }
+}
+
+function readManifestEntries(dir: string): RawManifestEntry[] {
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(dir, RAW_MANIFEST_NAME), "utf-8"));
     if (!Array.isArray(parsed)) return [];
-    // Entries must be plain basenames matching our own naming scheme, so a
-    // tampered manifest cannot point pruning at arbitrary paths.
-    return parsed.filter((f): f is string => typeof f === "string" && basename(f) === f && RAW_FILE_PATTERN.test(f));
+    const entries: RawManifestEntry[] = [];
+    for (const e of parsed) {
+      // Only well-formed {name, sha256} entries count. Legacy string
+      // entries and malformed objects are untrusted and inert (see above).
+      // Names must be plain basenames matching our naming scheme, so a
+      // tampered manifest cannot point pruning at arbitrary paths.
+      if (typeof e !== "object" || e === null) continue;
+      const { name, sha256 } = e as Record<string, unknown>;
+      if (typeof name !== "string" || basename(name) !== name || !RAW_FILE_PATTERN.test(name)) continue;
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) continue;
+      entries.push({ name, sha256 });
+    }
+    return entries;
   } catch { return []; }
 }
 
+/** Names of the hash-recorded raw files we own, oldest first. A
+ * missing/corrupt manifest means "we own nothing" (fail closed: delete
+ * nothing), never "delete by pattern". Legacy string entries are excluded:
+ * without a recorded hash they prove nothing. */
+export function readRawManifest(dir: string): string[] {
+  return readManifestEntries(dir).map((e) => e.name);
+}
+
 /**
- * Record `createdName` (just written by this process) in the manifest and
- * prune manifest entries beyond `cap`, oldest first. Files not in the
- * manifest — shipped history, foreign pattern-matching files, anything —
- * are never touched. Returns the surviving manifest entries.
+ * Record `createdName` (just written by this process, hashed now) in the
+ * manifest and prune entries beyond `cap`, oldest first. An entry beyond
+ * the cap is deleted ONLY if the file at that name is still a regular file
+ * whose content hashes to the recorded value; a replaced, tampered, or
+ * symlinked file is left in place and its entry dropped (it becomes inert
+ * foreign history). Files not in the manifest — shipped history, foreign
+ * pattern-matching files, anything — are never touched. Returns the
+ * surviving manifest entry names.
  */
 export function recordAndPruneRawFile(dir: string, createdName: string, cap: number = MAX_RAW_FILES): string[] {
-  const entries = readRawManifest(dir).filter((f) => f !== createdName);
-  entries.push(createdName);
+  const entries = readManifestEntries(dir).filter((e) => e.name !== createdName);
+  const createdHash = hashRawFile(dir, createdName);
+  // If the just-created file cannot be hashed as a regular file, do not
+  // record it: an entry without a trustworthy hash must never be prunable.
+  if (createdHash !== null) entries.push({ name: createdName, sha256: createdHash });
   while (entries.length > cap) {
-    const oldest = entries.shift() as string;
-    try { rmSync(join(dir, oldest)); } catch { /* already gone: still drop the entry */ }
+    const oldest = entries.shift() as RawManifestEntry;
+    if (hashRawFile(dir, oldest.name) === oldest.sha256) {
+      // Content provably unchanged since we created it. (rmSync on a path
+      // swapped for a symlink after the hash check unlinks the link only,
+      // never its target.)
+      try { rmSync(join(dir, oldest.name)); } catch { /* already gone: still drop the entry */ }
+    }
+    // Hash mismatch / non-regular / missing: delete nothing, drop entry.
   }
   // Drop entries whose files vanished externally so the manifest stays a
-  // truthful ownership record and the cap counts real files.
-  const surviving = entries.filter((f) => existsSync(join(dir, f)));
+  // truthful ownership record and the cap counts real files. lstat (not
+  // existsSync): a broken symlink at a recorded name still occupies it.
+  const surviving = entries.filter((e) => {
+    try { lstatSync(join(dir, e.name)); return true; } catch { return false; }
+  });
   writeFileSync(join(dir, RAW_MANIFEST_NAME), JSON.stringify(surviving));
-  return surviving;
+  return surviving.map((e) => e.name);
 }
 
 export class GeckoError extends Error {

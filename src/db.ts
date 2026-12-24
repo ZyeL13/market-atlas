@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG, timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -178,6 +178,17 @@ CREATE TABLE IF NOT EXISTS excavation_log (
  * column-presence check in openDb (SQLite has no ADD COLUMN IF NOT EXISTS). */
 const MIGRATION_004 = `ALTER TABLE outcomes ADD COLUMN input_fingerprint TEXT;`;
 
+/** Migration 005 — excavation candle fingerprint (schema v5, v1.6.1):
+ * hash of the final-observed candles an excavation actually ran over
+ * (timestamp + OHLCV + ingested_at), so coverage freshness notices a
+ * REVISED existing candle, not only a changed final-candle count.
+ * Nullable: pre-v5 rows carry NULL and count as stale/unknown coverage
+ * (never fresh) until the next excavation stamps the fingerprint.
+ * Applied as a column-presence check in openDb, same self-heal pattern
+ * as migration 004. Canonical copy in
+ * migrations/005_excavation_candle_fingerprint.sql. */
+const MIGRATION_005 = `ALTER TABLE excavation_log ADD COLUMN candle_fingerprint TEXT;`;
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -283,6 +294,8 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
   db.exec(MIGRATION_003);
   const outcomeCols = db.prepare("PRAGMA table_info(outcomes)").all() as unknown as { name: string }[];
   if (!outcomeCols.some((c) => c.name === "input_fingerprint")) db.exec(MIGRATION_004);
+  const excavationCols = db.prepare("PRAGMA table_info(excavation_log)").all() as unknown as { name: string }[];
+  if (!excavationCols.some((c) => c.name === "candle_fingerprint")) db.exec(MIGRATION_005);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());
@@ -300,11 +313,48 @@ function assertSchemaSupported(db: DatabaseSync): void {
   }
 }
 
-export function recordExcavation(db: DatabaseSync, poolId: number, timeframe: Timeframe, candleCount: number, signalCount: number): void {
-  db.prepare(`INSERT INTO excavation_log (pool_id, timeframe, excavated_at, candle_count, signal_count)
-    VALUES (?, ?, ?, ?, ?) ON CONFLICT(pool_id, timeframe) DO UPDATE SET
-    excavated_at = excluded.excavated_at, candle_count = excluded.candle_count, signal_count = excluded.signal_count`)
-    .run(poolId, timeframe, utcNow(), candleCount, signalCount);
+/** Final-observed candles for a pool/timeframe as of `nowTs`: period fully
+ * elapsed AND the stored revision was ingested at/after period end (same
+ * predicate as engine.isFinalObserved, expressed over db rows so db/stats
+ * share one definition). This is the exact candle set detection runs over. */
+export function finalObservedCandleRows(db: DatabaseSync, poolId: number, timeframe: Timeframe, nowTs: number): CandleRow[] {
+  return getCandles(db, poolId, timeframe).filter(
+    (c) => c.timestamp + PERIOD_SECONDS[timeframe] <= nowTs
+      && isFinalObservedRevision(c.timestamp, timeframe, c.ingested_at),
+  );
+}
+
+/** SHA-256 over the final candles an excavation ran over (timestamp +
+ * OHLCV + ingested_at, pool/timeframe domain-separated). Any revision to
+ * an existing final candle — value or provenance stamp — changes it, so
+ * coverage freshness is no longer count-only. */
+export function excavationCandleFingerprint(poolId: number, timeframe: Timeframe, candles: CandleRow[]): string {
+  const canonical = {
+    v: 1, poolId, timeframe,
+    candles: [...candles].sort((a, b) => a.timestamp - b.timestamp)
+      .map((c) => [c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.ingested_at]),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+/** Record an excavation and the fingerprint of the final candles it ran
+ * over. Callers that already computed that set (cli excavate) pass it so
+ * the stored count+fingerprint describe exactly the detection inputs;
+ * other callers (rebuild script) omit it and the set is read back from
+ * the DB as of now. When `finalCandles` is given its length is the
+ * stored count, keeping the count/fingerprint pair consistent. */
+export function recordExcavation(
+  db: DatabaseSync, poolId: number, timeframe: Timeframe,
+  candleCount: number, signalCount: number, finalCandles?: CandleRow[],
+): void {
+  const finals = finalCandles
+    ?? finalObservedCandleRows(db, poolId, timeframe, Math.floor(Date.now() / 1000));
+  const fingerprint = excavationCandleFingerprint(poolId, timeframe, finals);
+  db.prepare(`INSERT INTO excavation_log (pool_id, timeframe, excavated_at, candle_count, signal_count, candle_fingerprint)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pool_id, timeframe) DO UPDATE SET
+    excavated_at = excluded.excavated_at, candle_count = excluded.candle_count,
+    signal_count = excluded.signal_count, candle_fingerprint = excluded.candle_fingerprint`)
+    .run(poolId, timeframe, utcNow(), finalCandles ? finals.length : candleCount, signalCount, fingerprint);
 }
 
 /** Validated evidence parse: corrupt rows fail with a clear, attributable
@@ -395,17 +445,30 @@ export function isFinalObservedRevision(timestamp: number, timeframe: Timeframe,
 /** Insert candles; REVISED values for an existing period overwrite the
  * stored row (candle finalization: a partial in-progress candle first seen
  * mid-period must converge to its finalized values on re-ingest, never
- * freeze) — with one hard exception: a PARTIAL-observed revision
- * (ingested_at before period end) must never overwrite a FINAL-observed
- * stored row. A stale partial value re-ingested later (rebuild from an old
- * raw file, boundary-crossing fetch) would otherwise launder itself into
- * final evidence. Final-over-partial and final-over-final revisions still
- * overwrite; partial-over-partial keeps the newest partial.
+ * freeze) — with two hard exceptions, both about provenance recency:
+ *
+ * 1. A PARTIAL-observed revision (ingested_at before period end) must
+ *    never overwrite a FINAL-observed stored row. A stale partial value
+ *    re-ingested later (rebuild from an old raw file, boundary-crossing
+ *    fetch) would otherwise launder itself into final evidence.
+ * 2. Within one finality class (final-over-final, partial-over-partial)
+ *    an OLDER ingested_at must never overwrite a newer stored revision:
+ *    re-ingesting an old raw file must not roll a candle back to the
+ *    values that fetch saw. Equal ingested_at is last-wins, matching the
+ *    batch dedupe tie-break below. An unparseable ingested_at counts as
+ *    oldest (-Infinity) and partial-class, so it can only replace an
+ *    equally unparseable stored stamp.
+ *
+ * Final-over-partial always overwrites: a final stamp (>= period end) is
+ * necessarily newer than any parseable partial stamp (< period end), so
+ * it is monotonic by construction, and it must also replace a stored
+ * partial whose stamp is unparseable.
  *
  * Duplicate rows for one period inside a single batch are resolved
  * deterministically BEFORE writing: final-observed beats partial, then
- * latest ingested_at, then last in the batch. Returns # newly inserted
- * (revisions and rejected partial-over-final rows do not count as new). */
+ * latest ingested_at, then last in the batch — the same recency order
+ * the stored-row guard enforces. Returns # newly inserted (revisions
+ * and rejected stale revisions do not count as new). */
 export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]): number {
   const byKey = new Map<string, { row: Omit<CandleRow, "id">; index: number }>();
   candles.forEach((c, index) => {
@@ -434,12 +497,20 @@ export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]
       source = excluded.source, ingested_at = excluded.ingested_at`);
   db.exec("BEGIN IMMEDIATE");
   try {
+    const ingestedMs = (s: string): number => {
+      const t = Date.parse(s);
+      return Number.isFinite(t) ? t : -Infinity;
+    };
     for (const c of rows) {
       const tf = parseTimeframe(c.timeframe, "candle timeframe");
       const prev = existing.get(c.pool_id, c.timeframe, c.timestamp) as unknown as { ingested_at: string } | undefined;
-      if (prev && isFinalObservedRevision(c.timestamp, tf, prev.ingested_at)
-        && !isFinalObservedRevision(c.timestamp, tf, c.ingested_at)) {
-        continue; // partial revision must not overwrite final-observed row
+      if (prev) {
+        const prevFinal = isFinalObservedRevision(c.timestamp, tf, prev.ingested_at);
+        const newFinal = isFinalObservedRevision(c.timestamp, tf, c.ingested_at);
+        if (prevFinal && !newFinal) continue; // partial must not overwrite final-observed row
+        if (prevFinal === newFinal && ingestedMs(c.ingested_at) < ingestedMs(prev.ingested_at)) {
+          continue; // older revision must not roll back a newer one in its class
+        }
       }
       stmt.run(c.pool_id, c.timeframe, c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.source, c.ingested_at);
       if (!prev) inserted++;

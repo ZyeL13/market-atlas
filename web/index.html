@@ -90,11 +90,11 @@
       <p>Replay reproduced from point-in-time data: <b>${d.replay.reproduced ? 'YES' : 'NO'}</b> (cutoff ${esc(d.replay.cutoffIso)}). Re-run in the CLI: <code>atlas replay ${esc(String(d.signal.id))}</code>.</p>
       ${d.replay.notes.map((n) => `<p class="muted">• ${esc(n)}</p>`).join('')}
       <h2>Historical matches</h2>
-      ${d.matches.length === 0 ? '<p class="muted">No comparable historical events.</p>' : `<table><thead><tr><th>Date</th><th>Pool</th><th>Similarity</th><th>7d / 14d</th></tr></thead><tbody>
-      ${d.matches.map((m) => `<tr><td>${esc(m.eventDate)}</td><td>${esc(m.poolAddress.slice(0, 12))}…</td><td>${esc(String(Number(m.similarity).toFixed(3)))}</td><td>${esc(m.outcome7d || '—')} / ${esc(m.outcome14d || '—')}</td></tr><tr><td colspan="4" class="muted">${esc(m.explanation)}</td></tr>`).join('')}
+      ${d.matches.length === 0 ? '<p class="muted">No comparable historical events.</p>' : `<table><thead><tr><th>Date</th><th>Pool</th><th>Similarity</th><th>Outcomes</th></tr></thead><tbody>
+      ${d.matches.map((m) => `<tr><td>${esc(m.eventDate)}</td><td>${esc(m.poolAddress.slice(0, 12))}…</td><td>${esc(String(Number(m.similarity).toFixed(3)))}</td><td>${esc((m.outcomes && m.outcomes.length ? m.outcomes : [{label: m.outcome7d}, {label: m.outcome14d}]).map((o) => (o.label || '—') + (o.stale ? ' (STALE)' : '')).join(' / '))}</td></tr><tr><td colspan="4" class="muted">${esc(m.explanation)}</td></tr>`).join('')}
       </tbody></table>`}
       <h2>Outcome statistics</h2>
-      ${d.outcomes.length === 0 ? '<p class="muted">Not evaluated yet — run <code>atlas evaluate</code> once the windows have elapsed.</p>' : `<ul>${d.outcomes.map((o) => `<li>${esc(String(o.evaluation_window_days))}-day window: <b>${esc(o.outcome_label)}</b></li>`).join('')}</ul>`}
+      ${d.outcomes.length === 0 ? '<p class="muted">Not evaluated yet — run <code>atlas evaluate</code> once the windows have elapsed.</p>' : `<ul>${d.outcomes.map((o) => `<li>${esc(String(o.window_periods))}${d.signal.timeframe === 'hour' ? 'h' : 'd'} window: <b>${esc(o.outcome_label)}${o.stale ? ' (STALE)' : ''}</b></li>`).join('')}</ul>`}
       <h2>Field Report</h2>
       <p class="muted">Source: ${esc(rep.model)} · prompt ${esc(rep.promptVersion)}${rep.stored ? ' · stored in the reports table' : ' · generated on demand (deterministic)'}.</p>
       <pre>${esc(rep.markdown)}</pre>`;

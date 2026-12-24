@@ -10,19 +10,19 @@ import {
   retractStaleSignals, type CandleRow, type SnapshotRow,
 } from "./db.js";
 import { GeckoTerminalClient, splitPoolName } from "./gecko.js";
-import { detectSignals, isFinalObserved, matchPatterns, evaluateOutcome, patternStats } from "./engine.js";
+import { detectSignals, isFinalObserved, matchPatterns, evaluateOutcome, formatOutcomeLabel, patternStats } from "./engine.js";
 import { buildCandidates } from "./matches.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 import { generateFieldReport, resolveLlmProvider } from "./llm.js";
-import { evaluatePendingOutcomesDetailed } from "./evaluate.js";
+import { evaluatePendingOutcomesDetailed, isStoredOutcomeStale } from "./evaluate.js";
 import { isFinalPeriod } from "./timeframe.js";
 import { serveAtlas } from "./web.js";
 import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, SELECTION_BIAS_NOTE } from "./stats.js";
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.6.0 (provenance, stale-state fingerprints, allowlist LLM validator; engine 1.5.0, eval 1.4.0, schema v4)";
+const VERSION = "market-atlas 1.6.1 (validator residuals V-1..V-6, stale-label surfaces, coverage fingerprint; engine 1.5.0, eval 1.4.0, schema v5)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; }
 
@@ -135,12 +135,12 @@ function excavatePool(db: ReturnType<typeof openDb>, config: ReturnType<typeof l
     // pool/timeframe is stale and must be retracted (with its outcomes),
     // not left for stats/report to keep counting.
     const retracted = retractStaleSignals(db, pool.id, tf, new Set());
-    recordExcavation(db, pool.id, tf, finalCandles.length, 0);
+    recordExcavation(db, pool.id, tf, finalCandles.length, 0, finalCandles);
     return { candles: candles.length, finalCandles: finalCandles.length, minCandles: params.minCandles, detected: [] as ReturnType<typeof detectSignals>, ids: [] as number[], retracted, insufficient: true };
   }
   const detected = detectSignals(pool.pool_address, candles, snaps, config, tf, nowTs);
   const retracted = retractStaleSignals(db, pool.id, tf, new Set(detected.map((d) => d.detectedAt)));
-  recordExcavation(db, pool.id, tf, finalCandles.length, detected.length);
+  recordExcavation(db, pool.id, tf, finalCandles.length, detected.length, finalCandles);
   const ids = detected.map((d) => insertSignal(db, {
     pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", timeframe: tf, detected_at: d.detectedAt,
     baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct,
@@ -287,7 +287,7 @@ async function main(): Promise<void> {
       const matches = matchPatterns(evidence.feature, candidates);
       const human = matches.length === 0
         ? `No comparable historical events found for signal #${id}.`
-        : matches.map((m) => `${m.eventDate} · ${m.poolAddress} · similarity ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(signal.timeframe, o.windowPeriods)}: ${o.label ?? "unevaluated"}`).join(" · ")}\n    ${m.explanation}`).join("\n");
+        : matches.map((m) => `${m.eventDate} · ${m.poolAddress} · similarity ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(signal.timeframe, o.windowPeriods)}: ${formatOutcomeLabel(o.label, o.stale, "unevaluated")}`).join(" · ")}\n    ${m.explanation}`).join("\n");
       emit(flags, { signalId: id, timeframe: signal.timeframe, matches }, `Historical matches for signal #${id} (${dateStr(signal.detected_at, signal.timeframe)}, ${signal.timeframe}, pool ${pool?.pool_address}):\n${human}`);
       break;
     }
@@ -323,8 +323,8 @@ async function main(): Promise<void> {
           : "No feature row at detection time.\n") +
         `Thresholds: volumeAccel >= ${r.thresholds.volumeAccelMultiplier}x, |price change| < ${r.thresholds.priceChangeCapPct}%, completeness >= ${r.thresholds.minCompleteness}\n` +
         `Matches available at detection time: ${r.matchesAtDetectionTime.length}\n` +
-        r.matchesAtDetectionTime.map((m) => `  ${m.eventDate} · ${m.poolAddress} · sim ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)} ${o.label ?? "not yet known"}`).join(" · ")}`).join("\n") +
-        `\nOutcomes: ${r.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)}=${o.label}`).join(", ") || "none yet"}\n` +
+        r.matchesAtDetectionTime.map((m) => `  ${m.eventDate} · ${m.poolAddress} · sim ${m.similarity.toFixed(3)} · ${m.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)} ${formatOutcomeLabel(o.label, o.stale, "not yet known")}`).join(" · ")}`).join("\n") +
+        `\nOutcomes: ${r.outcomes.map((o) => `${windowLabel(r.timeframe, o.windowPeriods)}=${formatOutcomeLabel(o.label, o.stale, "none")}`).join(", ") || "none yet"}\n` +
         `Engine: ${r.engineVersion}\n` +
         (r.notes.length ? `Notes:\n${r.notes.map((n) => `  - ${n}`).join("\n")}` : "");
       emit(flags, r, human);
@@ -468,7 +468,7 @@ async function main(): Promise<void> {
         fail(`signal #${id} is a ${signal.timeframe} signal, not ${flags.timeframe} — export uses the signal's own timeframe`);
       const pool = getPoolById(db, signal.pool_id);
       const replay = replaySignal(db, id, config);
-      const payload = { signal: { ...signal, evidence: parseEvidence(signal.evidence_json, id) }, pool, outcomes: getOutcomes(db, id), replay, exportedAt: utcNow(), engineVersion: config.engineVersion };
+      const payload = { signal: { ...signal, evidence: parseEvidence(signal.evidence_json, id) }, pool, outcomes: getOutcomes(db, id).map((o) => ({ ...o, stale: isStoredOutcomeStale(db, signal, o, config) })), replay, exportedAt: utcNow(), engineVersion: config.engineVersion };
       const md = buildFieldReport(db, id, config);
       const isMd = flags.out?.endsWith(".md");
       const content = flags.json || !isMd ? JSON.stringify(payload, null, 2) : md;

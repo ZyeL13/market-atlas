@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import {
-  fingerprintOutcomeInputs, getOutcomes, listAllSignals, parseEvidence, upsertOutcome, utcNow,
-  type CandleRow, type SnapshotRow,
+  computeOutcomeFingerprint, fingerprintOutcomeInputs, getOutcomes, listAllSignals, parseEvidence,
+  upsertOutcome, utcNow, type CandleRow, type OutcomeRow, type SignalRow, type SnapshotRow,
 } from "./db.js";
 import { evaluateOutcome, type OutcomeLabel } from "./engine.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
@@ -48,6 +48,23 @@ export function evaluationVersionEquivalent(stored: string, config: AtlasConfig,
   // Daily rules unchanged between 1.1.0 and 1.2.0 (1.2.0 only added hourly).
   if (timeframe === "day" && stored === "atlas-eval/1.1.0" && config.evaluationVersion === "atlas-eval/1.2.0") return true;
   return false;
+}
+
+/** THE stale definition for a stored outcome, shared by every surface
+ * that displays one (compare/matches, replay, report, web, export):
+ * no fingerprint (pre-v4 row), a non-equivalent evaluation version, or
+ * a current-inputs fingerprint that no longer matches the stored one
+ * (window revision / threshold change / unformable fingerprint). */
+export function isStoredOutcomeStale(
+  db: DatabaseSync, signal: SignalRow, outcome: OutcomeRow, config: AtlasConfig,
+): boolean {
+  if (!outcome.input_fingerprint) return true;
+  const tf = parseTimeframe(signal.timeframe, "signal timeframe");
+  if (!evaluationVersionEquivalent(outcome.evaluation_version, config, tf)) return true;
+  return computeOutcomeFingerprint(
+    db, signal, outcome.window_periods,
+    { ...config, evaluationVersion: outcome.evaluation_version },
+  ) !== outcome.input_fingerprint;
 }
 
 export interface EvaluationRun { results: EvaluationResult[]; errors: { signalId: number; error: string }[] }

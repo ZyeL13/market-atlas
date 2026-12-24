@@ -1,6 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { dbStats, dbStatsByTimeframe, parseEvidence, type CandleRow, type SignalRow, type SnapshotRow } from "./db.js";
+import {
+  dbStats, dbStatsByTimeframe, excavationCandleFingerprint, finalObservedCandleRows,
+  parseEvidence, type CandleRow, type SignalRow, type SnapshotRow,
+} from "./db.js";
 import { detectSignals, evaluateOutcome, isFinalObserved, patternStats, type OutcomeLabel, type PatternStats } from "./engine.js";
 import { computeFeatures } from "./features.js";
 import { isFinalPeriod } from "./timeframe.js";
@@ -116,10 +119,13 @@ export interface TimeframePopulationStats {
   corruptSignals: number;
   excavationCoverage: {
     poolsWithCandles: number;
-    /** Pools whose excavation log matches the current final-candle count. */
+    /** Pools whose excavation log matches the current final candles
+     * (count AND candle fingerprint). */
     excavatedPools: number;
-    /** Pools excavated once but whose final-candle count has since moved:
-     * coverage is stale, not current — reported, never counted as covered. */
+    /** Pools excavated once but whose final candles have since changed
+     * (new final candle, revised existing candle, or no fingerprint on
+     * record): coverage is stale, not current — reported, never counted
+     * as covered. */
     staleExcavationPools: number;
     signalPools: number;
   };
@@ -283,23 +289,28 @@ export function timeframePopulationStats(
     };
   });
   const poolsWithCandles = (db.prepare("SELECT COUNT(DISTINCT pool_id) AS n FROM candles WHERE timeframe = ?").get(timeframe) as unknown as { n: number }).n;
-  // Coverage freshness: an excavation only covers the final candles that
-  // existed when it ran (excavation_log.candle_count). If the pool's
-  // current final-candle count has moved since, coverage is STALE —
-  // reported as stale, not silently counted as covered.
+  // Coverage freshness: an excavation only covers the final candles it
+  // ran over. Fresh requires BOTH the recorded final-candle count and
+  // the recorded candle fingerprint (timestamp+OHLCV+ingested_at) to
+  // match the current final set — revising an existing candle's volume
+  // changes detection inputs without moving the count, and must stale
+  // the coverage. A NULL fingerprint (pre-v5 row) or a missing column
+  // (pre-v5 DB opened read-only, so openDb could not self-heal it) is
+  // stale/unknown, never fresh.
   let excavatedPools = 0;
   let staleExcavationPools = 0;
   try {
-    const finalCounts = new Map<number, number>(
-      (db.prepare(`SELECT pool_id, COUNT(*) AS n FROM candles
-        WHERE timeframe = ? AND timestamp + ? <= ? AND unixepoch(ingested_at) >= timestamp + ?
-        GROUP BY pool_id`).all(timeframe, params.periodSeconds, nowTs, params.periodSeconds) as unknown as { pool_id: number; n: number }[])
-        .map((r) => [r.pool_id, r.n]),
-    );
-    const logRows = db.prepare("SELECT pool_id, candle_count FROM excavation_log WHERE timeframe = ?")
-      .all(timeframe) as unknown as { pool_id: number; candle_count: number }[];
+    const logCols = db.prepare("PRAGMA table_info(excavation_log)").all() as unknown as { name: string }[];
+    const fingerprintExpr = logCols.some((c) => c.name === "candle_fingerprint")
+      ? "candle_fingerprint" : "NULL AS candle_fingerprint";
+    const logRows = db.prepare(`SELECT pool_id, candle_count, ${fingerprintExpr} FROM excavation_log WHERE timeframe = ?`)
+      .all(timeframe) as unknown as { pool_id: number; candle_count: number; candle_fingerprint: string | null }[];
     for (const row of logRows) {
-      if ((finalCounts.get(row.pool_id) ?? 0) === row.candle_count) {
+      const finals = finalObservedCandleRows(db, row.pool_id, timeframe, nowTs);
+      const fresh = finals.length === row.candle_count
+        && row.candle_fingerprint !== null
+        && row.candle_fingerprint === excavationCandleFingerprint(row.pool_id, timeframe, finals);
+      if (fresh) {
         const hasCandles = db.prepare("SELECT 1 FROM candles WHERE pool_id = ? AND timeframe = ? LIMIT 1").get(row.pool_id, timeframe);
         if (hasCandles) excavatedPools++;
       } else {
@@ -341,7 +352,7 @@ export function formatPopulationStats(stats: TimeframePopulationStats): string[]
   const gapLabel = stats.timeframe === "day" ? "7d" : "24h";
   const lines = [
     `${stats.timeframe}: ${stats.currentSignalCount} current signals in ${stats.episodeCount} episodes (same pool, chained gap <= ${gapLabel}; episode outcome = first member with an outcome)${stats.staleSignals ? `; ${stats.staleSignals} stale stored signal(s) excluded from raw, episodes and null (current detection no longer fires — re-excavate to retract)` : ""}`,
-    `  rules (recomputed, same for signal + null): mean volume >= $${stats.rules.survivalMinVolumeUsd} AND >= ${stats.rules.survivalRelativeVolumePct}% of event volume, latest observed liquidity >= $${stats.rules.survivalMinLiquidityUsd} where observed (${stats.rules.evaluationVersion}); null = eligible non-signal candles in signal pools only; excavation coverage ${stats.excavationCoverage.excavatedPools}/${stats.excavationCoverage.poolsWithCandles} pools with candles (${stats.excavationCoverage.signalPools} signal pools)${stats.excavationCoverage.staleExcavationPools ? `; ${stats.excavationCoverage.staleExcavationPools} pool(s) with STALE excavation coverage (final-candle count moved since excavation — not counted as covered)` : ""}${stats.corruptSignals ? `; ${stats.corruptSignals} corrupt-evidence signal(s) excluded` : ""}`,
+    `  rules (recomputed, same for signal + null): mean volume >= $${stats.rules.survivalMinVolumeUsd} AND >= ${stats.rules.survivalRelativeVolumePct}% of event volume, latest observed liquidity >= $${stats.rules.survivalMinLiquidityUsd} where observed (${stats.rules.evaluationVersion}); null = eligible non-signal candles in signal pools only; excavation coverage ${stats.excavationCoverage.excavatedPools}/${stats.excavationCoverage.poolsWithCandles} pools with candles (${stats.excavationCoverage.signalPools} signal pools)${stats.excavationCoverage.staleExcavationPools ? `; ${stats.excavationCoverage.staleExcavationPools} pool(s) with STALE excavation coverage (final candles changed since excavation — not counted as covered)` : ""}${stats.corruptSignals ? `; ${stats.corruptSignals} corrupt-evidence signal(s) excluded` : ""}`,
   ];
   for (const w of stats.windows) {
     lines.push(

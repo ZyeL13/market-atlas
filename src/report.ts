@@ -1,9 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, windowLabel } from "./timeframe.js";
-import { computeOutcomeFingerprint, getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
-import { patternStats } from "./engine.js";
-import { evaluationVersionEquivalent } from "./evaluate.js";
+import { getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js";
+import { formatOutcomeLabel, patternStats } from "./engine.js";
+import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
 
@@ -72,7 +72,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
     lines.push("No comparable historical events were available at detection time.");
   } else {
     for (const m of replay.matchesAtDetectionTime) {
-      const outcomeText = m.outcomes.map((o) => `${windowLabel(tf, o.windowPeriods)} outcome: ${o.label ?? "not yet known at detection time"}`).join(" · ");
+      const outcomeText = m.outcomes.map((o) => `${windowLabel(tf, o.windowPeriods)} outcome: ${formatOutcomeLabel(o.label, o.stale, "not yet known at detection time")}`).join(" · ");
       lines.push(`- ${m.eventDate} · pool \`${m.poolAddress}\` · similarity ${m.similarity.toFixed(3)} · ${outcomeText} — ${m.explanation}`);
     }
   }
@@ -87,10 +87,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
       try { const m = JSON.parse(o.observed_metrics_json) as { reason?: unknown }; if (typeof m.reason === "string") reason = m.reason; } catch { /* keep corrupt note */ }
       // Flag outcomes whose input fingerprint no longer matches current
       // inputs/config instead of presenting the stale label as current.
-      const current = computeOutcomeFingerprint(db, signal, o.window_periods,
-        { ...config, evaluationVersion: o.evaluation_version });
-      const stale = !o.input_fingerprint || current === null || current !== o.input_fingerprint
-        || !evaluationVersionEquivalent(o.evaluation_version, config, tf);
+      const stale = isStoredOutcomeStale(db, signal, o, config);
       lines.push(`- ${windowLabel(tf, o.window_periods)} window: **${o.outcome_label}**${stale ? " (STALE — inputs/thresholds changed since evaluation; run `atlas evaluate` to recompute)" : ""} — ${reason}`);
     }
     lines.push("");

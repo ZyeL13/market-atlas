@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { timeframeParams, type AtlasConfig } from "./config.js";
-import { computeOutcomeFingerprint, getCandles, getOutcomes, getSignalById, parseEvidence, type SnapshotRow } from "./db.js";
+import { getCandles, getOutcomes, getSignalById, parseEvidence, type SnapshotRow } from "./db.js";
 import { parseTimeframe, type Timeframe } from "./timeframe.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
 import { finalObservedCandles, type MatchCandidate } from "./engine.js";
-import { evaluationVersionEquivalent } from "./evaluate.js";
+import { isStoredOutcomeStale } from "./evaluate.js";
 
 /**
  * Build match candidates from STORED signals for one target signal.
@@ -62,9 +62,7 @@ export function buildCandidates(
     // `atlas evaluate` is the recompute point.
     const stale = (w: number): boolean => {
       const o = outcomes.find((x) => x.window_periods === w);
-      if (!o) return false;
-      if (!o.input_fingerprint || !evaluationVersionEquivalent(o.evaluation_version, config, tf)) return true;
-      return computeOutcomeFingerprint(db, r, w, { ...config, evaluationVersion: o.evaluation_version }) !== o.input_fingerprint;
+      return o ? isStoredOutcomeStale(db, r, o, config) : false;
     };
     const windows = params.evaluationWindowsPeriods;
     out.push({

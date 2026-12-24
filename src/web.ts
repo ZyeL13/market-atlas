@@ -7,6 +7,7 @@ import type { AtlasConfig } from "./config.js";
 import { dbStats, dbStatsByTimeframe, getOutcomes, getPoolById, getSignalById, listSignals, parseEvidence } from "./db.js";
 import { matchPatterns, patternStats, type OutcomeLabel } from "./engine.js";
 import { buildCandidates } from "./matches.js";
+import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 import { populationStats, SELECTION_BIAS_NOTE } from "./stats.js";
@@ -87,7 +88,10 @@ function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {
   if (!signal) return null;
   const pool = getPoolById(db, signal.pool_id);
   const evidence = parseEvidence(signal.evidence_json, id) as unknown as Record<string, unknown>;
-  const outcomes = getOutcomes(db, id);
+  // Stored labels carry their stale flag so the page never presents a
+  // revised-inputs label as current (matches already carry it via
+  // buildCandidates outcomes[]).
+  const outcomes = getOutcomes(db, id).map((o) => ({ ...o, stale: isStoredOutcomeStale(db, signal, o, config) }));
   const candidates = buildCandidates(db, config, id, signal.pool_id, signal.detected_at);
   const feature = (evidence.feature ?? null) as Parameters<typeof matchPatterns>[0] | null;
   const matches = feature ? matchPatterns(feature, candidates) : [];
