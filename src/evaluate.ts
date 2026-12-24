@@ -125,7 +125,7 @@ export function evaluatePendingOutcomesDetailed(
       }
       const out = evaluateOutcome(s.detected_at, ev.feature.volume,
         candles.filter((c) => c.timestamp > s.detected_at), snaps, w, config, tf,
-        { baselineVolumeUsd: ev.feature.volumeBaseline });
+        { baselineVolumeUsd: ev.feature.volumeBaseline, evaluationVersion: config.evaluationVersion, nowTs });
       upsertOutcome(db, {
         signal_id: s.id, evaluation_window_days: w, window_periods: w, evaluated_at: utcNow(),
         outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics),

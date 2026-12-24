@@ -88,7 +88,7 @@ test("hourly detection: VLR gate blocks when VLR acceleration is too low (H1 hou
   const blocked = detectSignals("POOL", candles, [snap(FIXTURE_START_TS, 1_000_000), snap(eventTs - 1, 3_333_333)], DEFAULT_CONFIG, "hour");
   assert.equal(blocked.length, 0, "vlrPass === false must block the hourly signal");
   // Constant liquidity: VLR accel = volume accel = 5x -> passes.
-  const passed = detectSignals("POOL", candles, [snap(FIXTURE_START_TS, 1_000_000)], DEFAULT_CONFIG, "hour");
+  const passed = detectSignals("POOL", candles, [snap(eventTs - 168 * HOUR, 1_000_000)], DEFAULT_CONFIG, "hour"); // fresh within 7d recency limit (v1.8.0)
   assert.equal(passed.length, 1);
   assert.equal(passed[0].evidence.checks.vlrPass, true);
 });

@@ -10,7 +10,8 @@ import { buildCandidates } from "./matches.js";
 import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
-import { populationStats, SELECTION_BIAS_NOTE } from "./stats.js";
+import { populationStats, SELECTION_BIAS_NOTE, SPIKE_DETECTOR_NOTE, MECHANICAL_BIAS_NOTE } from "./stats.js";
+import { rulerForEvaluationVersion } from "./config.js";
 import { LLM_MODEL_FALLBACK } from "./llm.js";
 
 /**
@@ -68,7 +69,11 @@ export class RateLimiter {
 
 function overview(db: DatabaseSync, config: AtlasConfig) {
   const stats = dbStats(db);
-  const allOutcomes = db.prepare("SELECT outcome_label FROM outcomes").all() as unknown as { outcome_label: string }[];
+  // B-2: overview survival is filtered to the CURRENT evaluation
+  // version's ruler only — pooling versioned outcomes double-counts
+  // windows and mixes rulers. The ruler/version travel with the number.
+  const allOutcomes = db.prepare("SELECT outcome_label FROM outcomes WHERE evaluation_version = ?")
+    .all(config.evaluationVersion) as unknown as { outcome_label: string }[];
   const survival = patternStats(allOutcomes.map((o) => o.outcome_label as OutcomeLabel));
   const recent = listSignals(db, 10).map((s) => {
     const pool = getPoolById(db, s.pool_id);
@@ -80,7 +85,13 @@ function overview(db: DatabaseSync, config: AtlasConfig) {
       observedValue: s.observed_value, baselineValue: s.baseline_value, priceChangePct: s.price_change_pct,
     };
   });
-  return { ...stats, byTimeframe: dbStatsByTimeframe(db), survival, population: populationStats(db, config, Math.floor(Date.now() / 1000)), selectionBias: SELECTION_BIAS_NOTE, recentSignals: recent };
+  return {
+    ...stats, byTimeframe: dbStatsByTimeframe(db), survival,
+    survivalRuler: { evaluationVersion: config.evaluationVersion, ruler: rulerForEvaluationVersion(config.evaluationVersion) },
+    population: populationStats(db, config, Math.floor(Date.now() / 1000)),
+    selectionBias: SELECTION_BIAS_NOTE, spikeDetectorNote: SPIKE_DETECTOR_NOTE,
+    mechanicalBiasNote: MECHANICAL_BIAS_NOTE, recentSignals: recent,
+  };
 }
 
 function signalDetail(db: DatabaseSync, config: AtlasConfig, id: number) {

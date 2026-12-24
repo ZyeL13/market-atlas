@@ -1,3 +1,28 @@
+# Test Report — Market Atlas statistical-validity round (v1.8.0)
+
+Date: 2026-12-24 (WIB). Engine atlas-engine/1.7.0, eval atlas-eval/2.0.0, schema v6.
+
+## Result: 169 tests, 169 pass, 0 fail, 0 skipped, 0 todo
+
+157 pre-existing tests stay green (assertions updated only where v1.8.0 deliberately changed semantics, reasons in-test: engine version pin, 7d snapshot recency, baseline-required outcome helpers under the 2.0.0 stamp, ordinary sampled-episode counts, all-pool control scope, insufficient lift = null, headline wording) plus 12 new in `tests/upgrade-v18.test.ts`:
+
+1. H-1: 185 dense ordinary candles sample to exactly 27 episodes at 7d separation (14 at 14d, 26 phase-shifted, 3 hourly at 72h) — no collapse to first candle.
+2. H-2 stationary-null oracle end-to-end (60 pools x 220 daily candles, iid lognormal, seed 20261224): headline +1.8pp with both CIs including 0, raw ordinary +16.7pp (mechanical bias reproduced), matched ordinary 0.0pp, balance max |SMD| 1.86 -> 0.56, ordinary sampled episodes >1,000.
+3. H-3/A-6: optimal matching finds both pairs in the greedy-discard trigger (exact mapping asserted); unknown band never matches known; same-pool 10d separation ineligible, 25d eligible.
+4. H-3/A-14: 8d-old snapshot = VLR unavailable/unknown band, 6d-old used with exact age; baseline mean close/pre-trend exact.
+5. A-7/A-8: per-side pool gate, degenerate CI = null + insufficient, bootstrap reps validation throws, time-block CI brackets ~0.
+6. A-9/C-1: frozen holdout cutoff/purge/embargo counts exact (train n=2, validation n=1, purged >=1), insufficient splits print no numeric lift.
+7. A-10: compare candidate outcome hidden until window elapsed by target time.
+8. A-11/B-1: single baseline vintage (raw = group despite stored-evidence baseline differing), future `ingested_at` clamped/never final, ruler follows the stamp, malformed version rejected, legacy-config evaluate stamps legacy-ruler labels.
+9. A-12/A-13: VLR-FAIL price-moved spike in no control group; insufficient strata hide rates.
+10. B-2/B-3: web overview counts current-ruler outcomes only (2, not 4) with ruler label; LLM payload stale=false with legacy present; no permanent replay stale note.
+11. B-4/B-5/C-3: leftover `outcomes_new` recovered on reopen; fingerprint ruler-scoped; genuine pre-v6 DB migrates with rows preserved and triple-key insert working.
+12. Prospective: frozen definition/start asserted, pre-freeze spike excluded, candidate/plain counted exactly, INSUFFICIENT with no numeric lift; honesty carries prospective + spike-detector + mechanical-bias wording.
+
+Live verification (2026-12-24 ~21:15 WIB): no scan process running; backup `data/backups/market-atlas-20261224T141100Z.db` (48,730,112 bytes, integrity ok) before any mutation; `atlas evaluate` added 14 windows, 0 label flips vs backup, legacy 3,996 byte-identical, integrity ok; `atlas honesty` corrected headline daily 14d +3.3pp / hourly 72h -7.9pp vs price-moved, ordinary demoted, prospective n=0/0 INSUFFICIENT; `atlas prospective` ~1s. Build finished well before the 01:18 WIB scan cron; dist is the v1.8.0 build.
+
+Unverified: CLI `--llm` end-to-end with a real key (validator untouched this round except stale-scope + one limitation sentence; payload tests green); web dashboard visual check (API + HTML wording only); shipped-raw rebuild not re-measured under v1.8.0 (demo script prints exact counts; DEMO similarity qualified as time-dependent); prospective candidate has zero eligible episodes until 2026-12-25 UTC by design; honesty readout ~30-50s on live DB (hourly matching/bootstrap) — scan cron does not run it. Not pushed.
+
 # Test Report — Market Atlas legacy-outcome deletion fix (v1.7.1)
 
 Date: 2026-12-24. Runner: `npm test` = `tsc` build + `node scripts/run-tests.mjs` (skipped/todo fail the suite).

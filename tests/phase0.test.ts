@@ -28,7 +28,7 @@ function candle(poolId: number, d: number, volume: number, close = 1.01): Omit<C
   return {
     pool_id: poolId, timeframe: "day", timestamp: T0 + d * DAY,
     open: 1, high: Math.max(1.02, close), low: 0.99, close, volume,
-    source: "test", ingested_at: "2100-01-01T00:00:00Z",
+    source: "test", ingested_at: new Date((T0 + (d + 1) * DAY) * 1000).toISOString(),
   };
 }
 
@@ -44,14 +44,17 @@ test("Phase 0 bent ruler: post mean vs PRE-EVENT baseline, same yardstick for sp
   assert.equal(spike.label, "SURVIVED");
   assert.equal(spike.metrics.ruler, "pre-event-baseline");
   assert.equal(spike.metrics.baselineVolumeUsd, 1000);
-  assert.equal(evaluateOutcome(eventTs, 100000, mk(2000), [], 7, DEFAULT_CONFIG).label, "DEAD_END");
+  // B-1: legacy label only under a legacy stamp; omitting the baseline
+  // under the current 2.0.0 stamp is INCONCLUSIVE, never legacy.
+  assert.equal(evaluateOutcome(eventTs, 100000, mk(2000), [], 7, { ...DEFAULT_CONFIG, evaluationVersion: "atlas-eval/1.4.0" }).label, "DEAD_END");
+  assert.equal(evaluateOutcome(eventTs, 100000, mk(2000), [], 7, DEFAULT_CONFIG).label, "INCONCLUSIVE");
   // Ordinary candle, same baseline, post mean below baseline: DEAD_END —
   // the ordinary group no longer gets an easier bar than the signal.
   assert.equal(evaluateOutcome(eventTs, 1000, mk(900), [], 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 1000 }).label, "DEAD_END");
   // Exactly at baseline survives; $500 floor still applies; liquidity rule kept.
   assert.equal(evaluateOutcome(eventTs, 5000, mk(1000), [], 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 1000 }).label, "SURVIVED");
   assert.equal(evaluateOutcome(eventTs, 5000, mk(400), [], 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 300 }).label, "DEAD_END");
-  const liq = [{ id: 1, pool_id: 1, timestamp: eventTs + 7 * DAY, liquidity_usd: 100, volume_24h: null, price_usd: null, source: "test", ingested_at: "2100-01-01T00:00:00Z" }];
+  const liq = [{ id: 1, pool_id: 1, timestamp: eventTs + 7 * DAY, liquidity_usd: 100, volume_24h: null, price_usd: null, source: "test", ingested_at: new Date((eventTs + 7 * DAY) * 1000).toISOString() }];
   assert.equal(evaluateOutcome(eventTs, 5000, mk(2000), liq, 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 1000 }).label, "DEAD_END");
   // No usable baseline: INCONCLUSIVE, never DEAD_END.
   assert.equal(evaluateOutcome(eventTs, 5000, mk(2000), [], 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: null }).label, "INCONCLUSIVE");

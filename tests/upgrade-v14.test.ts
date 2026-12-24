@@ -152,16 +152,19 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     assert.equal(w7.raw.survivalRate, 0, "signal: mean $100 < $500 floor and < 10% of $5000");
     assert.equal(w7.episodes.survivalRate, 0);
     // Eligible ordinary candles (i>=14, window elapsed, excl. day 30):
-    // 7d: i=14..53 excl 30 = 39. Phase 0: ordinary group is EPISODE-
-    // clustered like signals — consecutive daily candles chain into one
-    // episode whose first member (i=14, post mean still high) survives
-    // under the pre-event-baseline ruler.
+    // 7d: i=14..53 excl 30 = 39. v1.8.0 (H-1): ordinary controls are
+    // sampled NON-OVERLAPPING with separation >= window (7d), not
+    // chained into one first-candle episode: sampled days 14,21,28,35,
+    // 42,49 -> survived 14,21; dead 28 (post mean below baseline), 35,
+    // 42, 49 (post $100 floor). Lift is INSUFFICIENT (1 signal episode)
+    // and therefore not printed numerically (A-13).
     assert.equal(w7.nullBaseline.eligibleCandles, 39);
-    assert.equal(w7.groups.ordinary.episodeCount, 1);
-    assert.equal(w7.nullBaseline.survived, 1);
-    assert.equal(w7.nullBaseline.deadEnd, 0);
-    assert.equal(w7.nullBaseline.survivalRate, 1);
-    assert.ok((w7.liftPp ?? 0) < 0, "signal survival below base rate => negative lift");
+    assert.equal(w7.groups.ordinary.episodeCount, 7, "sampled days 14..56 step 7; day 56 window not yet elapsed, 6 conclusive");
+    assert.equal(w7.nullBaseline.survived, 2);
+    assert.equal(w7.nullBaseline.deadEnd, 4);
+    assert.equal(w7.nullBaseline.survivalRate, 2 / 6);
+    assert.equal(w7.liftPp, null, "insufficient lift is not printed numerically");
+    assert.equal(w7.liftVsOrdinary.sufficient, false);
     const w14 = stats.windows.find((w) => w.windowPeriods === 14)!;
     assert.equal(w14.nullBaseline.eligibleCandles, 32);
 
@@ -171,7 +174,7 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     assert.equal(honesty.signalsWithoutOutcomes.day, 0);
     assert.equal(honesty.missingElapsedWindows.day, 0);
     const text = formatHonestyReport(honesty);
-    for (const needle of ["VLR-acceleration coverage: 0/1", "price-moved-spike controls", "Selection bias", "CONDITIONAL survival", "Known limits", "No historical liquidity"]) {
+    for (const needle of ["VLR-acceleration coverage: 0/1", "HEADLINE lift vs price-moved spikes", "Selection bias", "CONDITIONAL survival", "Known limits", "No historical liquidity"]) {
       assert.ok(text.includes(needle), `honesty text missing: ${needle}`);
     }
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
@@ -211,7 +214,7 @@ test("CLI: honesty, status, backup run against a temp DB", () => {
     const honesty = run(["honesty"]);
     assert.equal(honesty.status, 0, honesty.stderr);
     assert.match(honesty.stdout, /Selection bias/);
-    assert.match(honesty.stdout, /price-moved-spike controls/);
+    assert.match(honesty.stdout, /HEADLINE lift vs price-moved spikes/);
     const status = run(["status"]);
     assert.equal(status.status, 0, status.stderr);
     assert.match(status.stdout, /episodes/);

@@ -65,11 +65,22 @@ export function buildCandidates(
     const feat = computeFeatures(candles, snaps, targetBaseline, params.periodSeconds).find((f) => f.timestamp === r.detected_at);
     if (!feat) continue;
     const outcomes = getOutcomes(db, r.id);
-    const pick = (w: number): string | null => pickOutcome(outcomes, w, config.evaluationVersion)?.outcome_label ?? null;
+    // Outcome visibility (audit A-10): a candidate outcome is shown only
+    // once its full evaluation window had elapsed by the TARGET event
+    // time (point-in-time mode) — a candidate detected 1d before the
+    // target must not expose a 14d outcome ending 13d after it. In
+    // explicitly-labelled retrospective mode the horizon is now.
+    const outcomeHorizon = opts.retrospective ? nowTs : excludeDetectedAt;
+    const outcomeVisible = (w: number): boolean =>
+      r.detected_at + w * params.periodSeconds <= outcomeHorizon;
+    const pick = (w: number): string | null => outcomeVisible(w)
+      ? pickOutcome(outcomes, w, config.evaluationVersion)?.outcome_label ?? null
+      : null;
     // Flag stored outcomes whose input fingerprint went stale (window
     // revision / threshold change) instead of presenting them as current;
     // `atlas evaluate` is the recompute point.
     const stale = (w: number): boolean => {
+      if (!outcomeVisible(w)) return false;
       const o = pickOutcome(outcomes, w, config.evaluationVersion);
       return o ? isStoredOutcomeStale(db, r, o, config) : false;
     };

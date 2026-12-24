@@ -110,10 +110,31 @@ export const DEFAULT_CONFIG: AtlasConfig = {
   survivalMinVolumeUsd: 500,
   survivalRelativeVolumePct: 10,
   evaluationWindowsDays: [7, 14],
-  engineVersion: "atlas-engine/1.6.0",
+  engineVersion: "atlas-engine/1.7.0",
   evaluationVersion: "atlas-eval/2.0.0",
   dbBusyTimeoutMs: 5000,
 };
+
+export type SurvivalRuler = "pre-event-baseline" | "legacy-relative-event";
+
+/**
+ * THE ruler mapping (audit B-1, v1.8.0): the survival ruler is a pure
+ * function of the stamped evaluation version, everywhere — evaluate,
+ * stats, fixture/rebuild scripts, fingerprints. It is never selected by
+ * whether a caller happened to pass a baseline value: a legacy-version
+ * config produces legacy-ruler labels stamped legacy, and a 2.x config
+ * produces baseline-ruler labels, so a row's stamp always describes the
+ * rule that produced it. Unknown/malformed versions fail loudly instead
+ * of silently picking a ruler.
+ * - atlas-eval/2.0.0+ : post-event mean >= pre-event baseline mean.
+ * - atlas-eval/1.x    : post-event mean >= survivalRelativeVolumePct%
+ *                       of event volume (legacy, kept versioned).
+ */
+export function rulerForEvaluationVersion(evaluationVersion: string): SurvivalRuler {
+  const m = /^atlas-eval\/(\d+)\.(\d+)\.(\d+)$/.exec(evaluationVersion);
+  if (!m) throw new Error(`Invalid evaluationVersion ${JSON.stringify(evaluationVersion)}: expected "atlas-eval/<major>.<minor>.<patch>" so its survival ruler is unambiguous`);
+  return Number(m[1]) >= 2 ? "pre-event-baseline" : "legacy-relative-event";
+}
 
 /**
  * Validate the merged config. Every numeric field must be a finite number of
@@ -230,6 +251,10 @@ export function validateConfig(config: AtlasConfig): void {
   if (typeof config.geckoTerminalBaseUrl !== "string" || config.geckoTerminalBaseUrl.length === 0) fail(`geckoTerminalBaseUrl must be a non-empty string`);
   if (typeof config.engineVersion !== "string" || config.engineVersion.length === 0) fail(`engineVersion must be a non-empty string`);
   if (typeof config.evaluationVersion !== "string" || config.evaluationVersion.length === 0) fail(`evaluationVersion must be a non-empty string`);
+  // Ruler must be derivable from the stamp (B-1): malformed versions that
+  // would leave the ruler ambiguous are rejected at config load.
+  try { rulerForEvaluationVersion(config.evaluationVersion); }
+  catch (e) { fail((e as Error).message); }
 }
 
 /** True for IPv4 literals in private / loopback / link-local / CGNAT /

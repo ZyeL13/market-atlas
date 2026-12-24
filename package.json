@@ -17,5 +17,5 @@
     "test": "npm run build && node scripts/run-tests.mjs"
   },
   "type": "module",
-  "version": "1.7.1"
+  "version": "1.8.0"
 }

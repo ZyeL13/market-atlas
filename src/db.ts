@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
-import { DEFAULT_CONFIG, timeframeParams, type AtlasConfig } from "./config.js";
+import { DEFAULT_CONFIG, rulerForEvaluationVersion, timeframeParams, type AtlasConfig } from "./config.js";
 import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
@@ -317,6 +317,20 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec(`PRAGMA busy_timeout = ${Math.trunc(config.dbBusyTimeoutMs)};`);
   db.exec(MIGRATION_001);
+  // Leftover *_new table recovery (audit B-4): migrations 002/006 rebuild
+  // tables via a *_new staging table inside a transaction, so a leftover
+  // can only come from manual/external interference — but it must not
+  // brick every future openDb (CREATE TABLE outcomes_new would throw).
+  // If the real table exists, the staging table is debris: drop it. If
+  // the real table is missing, the staging table is the only copy:
+  // rename it into place. Same mechanism for both rebuild migrations.
+  for (const base of ["signals", "outcomes"]) {
+    const staging = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(`${base}_new`);
+    if (!staging) continue;
+    const real = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(base);
+    if (real) db.exec(`DROP TABLE ${base}_new`);
+    else db.exec(`ALTER TABLE ${base}_new RENAME TO ${base}`);
+  }
   const signalCols = db.prepare("PRAGMA table_info(signals)").all() as unknown as { name: string }[];
   if (!signalCols.some((c) => c.name === "timeframe")) {
     db.exec(MIGRATION_002);
@@ -356,7 +370,8 @@ function assertSchemaSupported(db: DatabaseSync): void {
 export function finalObservedCandleRows(db: DatabaseSync, poolId: number, timeframe: Timeframe, nowTs: number): CandleRow[] {
   return getCandles(db, poolId, timeframe).filter(
     (c) => c.timestamp + PERIOD_SECONDS[timeframe] <= nowTs
-      && isFinalObservedRevision(c.timestamp, timeframe, c.ingested_at),
+      && isFinalObservedRevision(c.timestamp, timeframe, c.ingested_at)
+      && Date.parse(c.ingested_at) / 1000 <= Math.max(nowTs, Math.floor(Date.now() / 1000)) + 300,
   );
 }
 
@@ -511,7 +526,18 @@ export function isFinalObservedRevision(timestamp: number, timeframe: Timeframe,
  * latest ingested_at, then last in the batch — the same recency order
  * the stored-row guard enforces. Returns # newly inserted (revisions
  * and rejected stale revisions do not count as new). */
-export function insertCandles(db: DatabaseSync, candles: Omit<CandleRow, "id">[]): number {
+/** Clamp a future ingested_at stamp to now (audit A-11): a stamp beyond
+ * clock skew (300s) claims observation that has not happened; storing it
+ * verbatim would make the row final-observed evidence from the future.
+ * Unparseable stamps pass through (they already count as partial/oldest). */
+export function clampIngestedAt(ingestedAt: string, nowMs: number = Date.now()): string {
+  const t = Date.parse(ingestedAt);
+  if (Number.isFinite(t) && t > nowMs + 300_000) return new Date(nowMs).toISOString();
+  return ingestedAt;
+}
+
+export function insertCandles(db: DatabaseSync, candlesIn: Omit<CandleRow, "id">[]): number {
+  const candles = candlesIn.map((c) => ({ ...c, ingested_at: clampIngestedAt(c.ingested_at) }));
   const byKey = new Map<string, { row: Omit<CandleRow, "id">; index: number }>();
   candles.forEach((c, index) => {
     const tf = parseTimeframe(c.timeframe, "candle timeframe");
@@ -576,7 +602,7 @@ export function getCandles(db: DatabaseSync, poolId: number, timeframe: string, 
 
 export function insertSnapshot(db: DatabaseSync, s: Omit<SnapshotRow, "id">): number {
   const r = db.prepare(`INSERT INTO snapshots (pool_id, timestamp, liquidity_usd, volume_24h, price_usd, source, ingested_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(s.pool_id, s.timestamp, s.liquidity_usd, s.volume_24h, s.price_usd, s.source, s.ingested_at);
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(s.pool_id, s.timestamp, s.liquidity_usd, s.volume_24h, s.price_usd, s.source, clampIngestedAt(s.ingested_at));
   return Number(r.lastInsertRowid);
 }
 
@@ -696,21 +722,31 @@ export function fingerprintOutcomeInputs(args: {
   // atlas-eval/2.x labels depend on the pre-event baseline, so it joins
   // the fingerprint; legacy-version fingerprints keep the exact v1
   // canonical form so stored legacy rows do not spuriously go stale.
-  const baselineRuler = /^atlas-eval\/[2-9]\d*\./.test(config.evaluationVersion);
+  const baselineRuler = rulerForEvaluationVersion(config.evaluationVersion) === "pre-event-baseline";
   const canonical = {
-    v: baselineRuler ? 2 : 1,
+    // v3 (baseline ruler, v1.8.0): legacy-only survivalRelativeVolumePct
+    // no longer churns baseline-ruler fingerprints (audit B-5). Legacy
+    // canonical form (v1) is byte-identical to before so stored legacy
+    // rows do not spuriously go stale.
+    v: baselineRuler ? 3 : 1,
     poolId: args.poolId, timeframe, detectedAt: args.detectedAt,
     eventVolume: args.eventVolume,
     ...(baselineRuler ? { baselineVolume: args.baselineVolume ?? null, ruler: "pre-event-baseline" } : {}),
     windowPeriods: args.windowPeriods,
     evaluationWindowsPeriods: timeframeParams(config, timeframe).evaluationWindowsPeriods,
     evaluationVersion: config.evaluationVersion,
-    thresholds: {
-      survivalMinVolumeUsd: config.survivalMinVolumeUsd,
-      survivalRelativeVolumePct: config.survivalRelativeVolumePct,
-      survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
-      minCompleteness: config.minCompleteness,
-    },
+    thresholds: baselineRuler
+      ? {
+        survivalMinVolumeUsd: config.survivalMinVolumeUsd,
+        survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
+        minCompleteness: config.minCompleteness,
+      }
+      : {
+        survivalMinVolumeUsd: config.survivalMinVolumeUsd,
+        survivalRelativeVolumePct: config.survivalRelativeVolumePct,
+        survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
+        minCompleteness: config.minCompleteness,
+      },
     eventCandle: args.eventCandle ? candleTuple(args.eventCandle) : null,
     windowCandles: [...args.windowCandles].sort((a, b) => a.timestamp - b.timestamp).map(candleTuple),
     snapshots: [...args.snapshots].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)

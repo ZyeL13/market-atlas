@@ -2,7 +2,7 @@
   "baselineDays": 14,
   "dbBusyTimeoutMs": 5000,
   "dbPath": "data/market-atlas.db",
-  "engineVersion": "atlas-engine/1.6.0",
+  "engineVersion": "atlas-engine/1.7.0",
   "evaluationVersion": "atlas-eval/2.0.0",
   "evaluationWindowsDays": [
     7,

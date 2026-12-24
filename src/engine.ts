@@ -1,4 +1,4 @@
-import { timeframeParams, type AtlasConfig } from "./config.js";
+import { rulerForEvaluationVersion, timeframeParams, type AtlasConfig, type SurvivalRuler } from "./config.js";
 import { isFinalPeriod, windowLabel, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 import type { CandleRow } from "./db.js";
 import { computeFeatures, type DayFeatures } from "./features.js";
@@ -29,12 +29,39 @@ export interface SignalEvidence {
   interpretation: string;
 }
 
+/**
+ * Spike-detector acknowledgement (v1.8.0, user decision 2026-12-24):
+ * UNUSUAL_TURNOVER keeps its name, but it is described honestly as what
+ * the evidence supports — a VOLUME-SPIKE detector. The price-stillness
+ * condition (|price| < cap) has no demonstrated added value over
+ * price-moved spikes: daily lift vs price-moved straddles 0 and hourly
+ * lift is negative (see `atlas honesty`, headline comparator =
+ * price-moved spikes). Any edge is the volume spike itself, conditional
+ * on discovery. This wording travels with the signal everywhere.
+ */
+export const SPIKE_DETECTOR_NOTE =
+  "UNUSUAL_TURNOVER is a volume-spike detector: the price-stillness condition has no demonstrated added value beyond the volume spike itself (lift vs price-moved spikes is ~zero daily and negative hourly; price-stillness is unproven). Treat this as a spike event, not as evidence that stillness predicts survival.";
+
+/** Clock-skew allowance for ingested_at stamps (seconds). A stamp further
+ * in the future than this is not evidence of observation (A-11). */
+export const INGESTED_AT_FUTURE_SKEW_SECONDS = 300;
+
 /** Final AND observed after period end: a candle fetched mid-period and
- * never revised is partial forever, even after its period ends. */
+ * never revised is partial forever, even after its period ends. An
+ * ingested_at in the future (beyond clock skew vs the REAL clock) is
+ * never final-observed evidence — a 2100 stamp cannot launder a candle
+ * into the past (A-11); write paths clamp such stamps to now (see
+ * db.insertCandles). The future check is against the real clock, not
+ * the analysis horizon `nowTs`: backfilled history legitimately has
+ * ingested_at after a replay cutoff, and the horizon's job is only to
+ * bound which periods were complete by then. */
 export function isFinalObserved(c: CandleRow, timeframe: Timeframe, nowTs: number): boolean {
   if (!isFinalPeriod(c.timestamp, timeframe, nowTs)) return false;
   const ing = Date.parse(c.ingested_at) / 1000;
-  return Number.isFinite(ing) && ing >= c.timestamp + PERIOD_SECONDS[timeframe];
+  const realNow = Math.floor(Date.now() / 1000);
+  return Number.isFinite(ing)
+    && ing >= c.timestamp + PERIOD_SECONDS[timeframe]
+    && ing <= Math.max(nowTs, realNow) + INGESTED_AT_FUTURE_SKEW_SECONDS;
 }
 
 /** The only candle set any feature/detection/match computation may use:
@@ -100,9 +127,9 @@ export function detectSignals(
       },
       checks: { volumeAccelPass, vlrPass, vlrState: vlrPass === null ? "UNAVAILABLE" : vlrPass ? "PASS" : "FAIL", priceChangePass, completenessPass, baselinePass },
       liquidityNote: f.vlr === null
-        ? "No liquidity snapshot existed at or before this event, so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated."
+        ? "No fresh liquidity snapshot existed at or before this event (none, or older than the 7-day recency limit), so VLR could not be computed. Historical liquidity is not available from OHLCV backfill; VLR is recorded as null, not estimated."
         : `VLR ${f.vlr.toFixed(4)} from a liquidity snapshot at or before the event; VLR acceleration ${f.vlrAccel === null ? "n/a (no VLR baseline)" : f.vlrAccel.toFixed(2) + "x"}.`,
-      interpretation: `Unusual turnover: ${timeframe === "day" ? "daily" : "hourly"} volume was far above its baseline of the nearest ${params.baselinePeriods} valid prior candles (actual span ${f.baselineSpanSeconds !== null && f.baselineSpanSeconds !== undefined ? `${(f.baselineSpanSeconds / params.periodSeconds).toFixed(1)} periods` : "unknown"}; gaps stretch the calendar span, completeness is judged on the calendar window) while the price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that.`,
+      interpretation: `Unusual turnover: ${timeframe === "day" ? "daily" : "hourly"} volume was far above its baseline of the nearest ${params.baselinePeriods} valid prior candles (actual span ${f.baselineSpanSeconds !== null && f.baselineSpanSeconds !== undefined ? `${(f.baselineSpanSeconds / params.periodSeconds).toFixed(1)} periods` : "unknown"}; gaps stretch the calendar span, completeness is judged on the calendar window) while the price move stayed small. This is NOT evidence of accumulation and says nothing about buyer/seller dominance — OHLCV alone cannot show that. ${SPIKE_DETECTOR_NOTE}`,
     };
     out.push({
       timeframe,
@@ -284,8 +311,11 @@ export interface OutcomeEvaluation {
     /** Pre-event baseline mean volume (atlas-eval/2.0.0 ruler); null on
      * legacy-ruler evaluations that did not supply one. */
     baselineVolumeUsd: number | null;
-    /** Which survival ruler produced this label. */
-    ruler: "pre-event-baseline" | "legacy-relative-event";
+    /** Which survival ruler produced this label (function of the stamped
+     * evaluation version, B-1). */
+    ruler: SurvivalRuler;
+    /** The evaluation version whose ruler produced this label. */
+    evaluationVersion: string;
     latestLiquidityUsd: number | null;
     liquidityObservations: number;
     reason: string;
@@ -295,15 +325,17 @@ export interface OutcomeEvaluation {
 /**
  * Explicit rules (see docs/METHODOLOGY.md):
  * - completeness < minCompleteness -> INCONCLUSIVE (missing data is never DEAD_END)
- * - atlas-eval/2.0.0 ruler (baselineVolumeUsd supplied): post-event mean
- *   volume must be >= the PRE-EVENT baseline mean AND >= survivalMinVolumeUsd.
- *   The legacy ruler (>= survivalRelativeVolumePct% of EVENT volume) was a
- *   bent ruler: a spike signal had to retain 10% of spike volume while an
- *   ordinary candle only 10% of ordinary volume, so signal-vs-null lift was
- *   partly mechanical. The pre-event baseline is the same yardstick for
- *   signal, ordinary and price-moved-spike observations alike.
- * - legacy ruler (no baseline supplied, pre-2.0.0 callers/tests only):
- *   mean >= survivalRelativeVolumePct% of event volume, as before.
+ * - Ruler is a pure function of the stamped evaluation version (B-1,
+ *   rulerForEvaluationVersion): atlas-eval/2.x = post-event mean >= the
+ *   PRE-EVENT baseline mean AND >= survivalMinVolumeUsd; atlas-eval/1.x
+ *   (legacy) = mean >= survivalRelativeVolumePct% of EVENT volume.
+ *   Passing or omitting baselineVolumeUsd NEVER selects the ruler: under
+ *   a 2.x stamp a missing baseline is INCONCLUSIVE, and under a 1.x stamp
+ *   a supplied baseline is ignored for the label. (The legacy ruler was
+ *   bent in the opposite direction — spike signals faced a far higher
+ *   bar than ordinary candles; the baseline ruler is the same yardstick
+ *   for all groups, though vs ordinary it still mechanically favours
+ *   spike-selected groups, see stats.ts H-2.)
  * - liquidity observed in window and latest < survivalMinLiquidityUsd -> DEAD_END
  *   (kept under both rulers; absent liquidity -> volume only, noted).
  * - otherwise SURVIVED (a price rise alone never suffices).
@@ -316,7 +348,7 @@ export function evaluateOutcome(
   windowPeriods: number,
   config: AtlasConfig,
   timeframe: Timeframe = "day",
-  opts: { baselineVolumeUsd?: number | null } = {},
+  opts: { baselineVolumeUsd?: number | null; evaluationVersion?: string; nowTs?: number } = {},
 ): OutcomeEvaluation {
   const windowDays = windowPeriods; // legacy name in reason strings / metrics
   const win = windowLabel(timeframe, windowPeriods); // "7d" daily, "24h" hourly
@@ -331,14 +363,18 @@ export function evaluateOutcome(
     if (c.timestamp <= eventTimestamp || c.timestamp > eventTimestamp + windowPeriods * periodSeconds) continue;
     if (c.timestamp % periodSeconds !== 0 || !Number.isFinite(c.volume) || c.volume < 0) continue;
     const ing = Date.parse(c.ingested_at) / 1000;
+    const nowTs = opts.nowTs ?? Math.floor(Date.now() / 1000);
     if (!Number.isFinite(ing) || ing < c.timestamp + periodSeconds) continue; // partial-frozen, not final evidence
+    if (ing > Math.max(nowTs, Math.floor(Date.now() / 1000)) + INGESTED_AT_FUTURE_SKEW_SECONDS) continue; // future stamp vs real clock: not observed (A-11)
     byPeriod.set(c.timestamp, c);
   }
   const windowCandles = [...byPeriod.values()];
   const observed = windowCandles.length;
   const completeness = expected > 0 ? Math.min(1, observed / expected) : 0;
   const meanVolume = observed > 0 ? windowCandles.reduce((a, c) => a + c.volume, 0) / observed : null;
-  const useBaselineRuler = "baselineVolumeUsd" in opts;
+  const evaluationVersion = opts.evaluationVersion ?? config.evaluationVersion;
+  const ruler = rulerForEvaluationVersion(evaluationVersion);
+  const useBaselineRuler = ruler === "pre-event-baseline";
   const baselineVolume = useBaselineRuler ? (opts.baselineVolumeUsd ?? null) : null;
   const relativeThreshold = !useBaselineRuler && eventVolume > 0 ? (eventVolume * config.survivalRelativeVolumePct) / 100 : null;
   // Latest OBSERVED liquidity: null-liquidity snapshots are not observations.
@@ -385,7 +421,7 @@ export function evaluateOutcome(
       meanVolumeUsd: meanVolume, eventVolumeUsd: eventVolume,
       relativeVolumeThresholdUsd: relativeThreshold,
       baselineVolumeUsd: baselineVolume,
-      ruler: useBaselineRuler ? "pre-event-baseline" : "legacy-relative-event",
+      ruler, evaluationVersion,
       latestLiquidityUsd: latestLiquidity, liquidityObservations: liqObs.length, reason,
     },
   };

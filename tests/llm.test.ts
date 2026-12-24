@@ -32,7 +32,7 @@ function setupFixture() {
   const eventTs = detected[0].detectedAt;
   for (const w of [7, 14]) {
     const after = candles.filter((c) => c.timestamp > eventTs && c.timestamp <= eventTs + w * DAY);
-    const out = evaluateOutcome(eventTs, detected[0].observedValue ?? 0, after, [] as unknown as SnapshotRow[], w, DEFAULT_CONFIG);
+    const out = evaluateOutcome(eventTs, detected[0].observedValue ?? 0, after, [] as unknown as SnapshotRow[], w, DEFAULT_CONFIG, "day", { baselineVolumeUsd: detected[0].baselineValue });
     upsertOutcome(db, { signal_id: id, evaluation_window_days: w, evaluated_at: utcNow(), outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics), evaluation_version: DEFAULT_CONFIG.evaluationVersion });
   }
   return { dir, db, id };

@@ -158,8 +158,11 @@ export function replaySignal(db: DatabaseSync, signalId: number, config: AtlasCo
     evaluatedAt: o.evaluated_at, stale: isStoredOutcomeStale(db, signal, o, config),
     evaluationVersion: o.evaluation_version,
   }));
-  if (outcomes.some((o) => o.stale)) {
-    notes.push("Stored outcome(s) are STALE: their inputs or survival thresholds changed since evaluation — run `atlas evaluate` to recompute before trusting the label(s).");
+  // B-3: only CURRENT-version staleness is actionable. Legacy-ruler rows
+  // are historical record (version-mismatched by design); flagging them
+  // made this note permanent and unactionable.
+  if (outcomes.some((o) => o.stale && o.evaluationVersion === config.evaluationVersion)) {
+    notes.push("Stored outcome(s) under the current evaluation version are STALE: their inputs or survival thresholds changed since evaluation — run `atlas evaluate` to recompute before trusting the label(s). Legacy-ruler rows are historical record, not stale.");
   }
   return {
     signalId, signalType: signal.signal_type, timeframe: tf, poolAddress: pool.pool_address,

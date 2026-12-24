@@ -142,7 +142,11 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
       try { const m = JSON.parse(o.observed_metrics_json) as { reason?: unknown }; if (typeof m.reason === "string") reason = m.reason; } catch { /* corrupt note */ }
       // Stale stored outcomes are labelled stale in the payload too
       // (v1.6.1): the LLM must not narrate a stale label as current.
-      const stale = replay.outcomes.find((r) => r.windowPeriods === o.window_periods)?.stale ?? false;
+      // B-3: match window AND evaluation version — replay.outcomes carries
+      // every version, and the legacy row (always version-mismatched)
+      // must not mark a fresh current-ruler outcome stale.
+      const stale = replay.outcomes.find((r) => r.windowPeriods === o.window_periods
+        && r.evaluationVersion === o.evaluation_version)?.stale ?? false;
       return { windowPeriods: o.window_periods, windowDays: o.window_periods, label: capPayloadString(o.outcome_label, 32), reason: capPayloadString(reason, 500), stale };
     }),
     patternStats: stats,
@@ -151,6 +155,7 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
     limitations: [
       "Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event.",
       "A high historical survival rate is not a prediction guarantee; sample sizes are small and the market regime may differ.",
+      "This signal is a volume spike detector; the price stillness condition has no demonstrated added value beyond the volume spike itself.",
       "Selection bias: pools enter from trending/new lists, so survival here is conditional on a pool being discovered — pools that died before trending are never observed.",
       `Survival (${config.evaluationVersion}) requires mean ${tf === "day" ? "daily" : "hourly"} volume over the evaluation window to be at or above BOTH the absolute $${config.survivalMinVolumeUsd} floor AND the pre-event baseline mean volume, plus $${config.survivalMinLiquidityUsd} latest observed liquidity where observed.`,
       tf === "day"

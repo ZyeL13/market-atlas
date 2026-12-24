@@ -94,7 +94,7 @@ for (const p of pools) {
     const id = insertSignal(db, { pool_id: pool.id, signal_type: "UNUSUAL_TURNOVER", detected_at: d.detectedAt, baseline_value: d.baselineValue, observed_value: d.observedValue, price_change_pct: d.priceChangePct, evidence_json: JSON.stringify(d.evidence), engine_version: config.engineVersion, created_at: utcNow() });
     for (const w of config.evaluationWindowsDays) {
       const after = candles.filter((c) => c.timestamp > d.detectedAt && c.timestamp <= d.detectedAt + w * DAY);
-      const out = evaluateOutcome(d.detectedAt, d.observedValue ?? 0, after, [], w, config);
+      const out = evaluateOutcome(d.detectedAt, d.observedValue ?? 0, after, [], w, config, "day", { baselineVolumeUsd: d.baselineValue, evaluationVersion: config.evaluationVersion });
       upsertOutcome(db, { signal_id: id, evaluation_window_days: w, evaluated_at: utcNow(), outcome_label: out.label, observed_metrics_json: JSON.stringify(out.metrics), evaluation_version: config.evaluationVersion });
       console.log(`  signal #${id} ${w}d -> ${out.label}`);
     }

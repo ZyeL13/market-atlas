@@ -6,6 +6,19 @@ import type { CandleRow, SnapshotRow } from "./db.js";
  * A missing value is null, never zero.
  */
 
+/**
+ * Maximum age of a liquidity snapshot for it to count as an observation
+ * at a candle (audit H-3/A-14, v1.8.0): a snapshot older than this is
+ * STALE — VLR is null (UNAVAILABLE, gate skipped) and the liquidity band
+ * is "unknown", never a same-band claim built on years-old reserves.
+ * 7 days: liquidity in these pools moves fast, and the scan cadence
+ * refreshes snapshots far more often than weekly for tracked pools, so
+ * a fresher-than-weekly snapshot is a reasonable recency bar. The limit
+ * is a stated constant, not tuned per result; stats report how many
+ * observations fall into unknown-liquidity because of it.
+ */
+export const SNAPSHOT_MAX_AGE_SECONDS = 7 * 86400;
+
 export interface DayFeatures {
   timestamp: number;
   open: number; high: number; low: number; close: number; volume: number;
@@ -24,6 +37,20 @@ export interface DayFeatures {
   vlrBaseline: number | null; // mean VLR of previous N valid candles with liquidity
   vlrAccel: number | null;
   completeness: number; // candles present / candles expected over the lookback window
+  /** Mean close over the baseline candles (v1.8.0 prospective candidate:
+   * "close above baseline mean close"). Null with no baseline. */
+  baselineMeanClose?: number | null;
+  /** Pre-event volume trend: log(mean volume of second half of baseline /
+   * mean volume of first half). Matching covariate (H-3); null when the
+   * baseline is too short or a half-mean is non-positive. */
+  baselineVolumeTrend?: number | null;
+  /** Pre-event price trend: (last baseline close / first baseline close
+   * - 1) * 100. Matching covariate (H-3); null with no baseline. */
+  baselinePriceTrendPct?: number | null;
+  /** Age in seconds of the liquidity snapshot used for VLR at this candle
+   * (null = none within SNAPSHOT_MAX_AGE_SECONDS). Recency is reported,
+   * never hidden (A-14). */
+  liquiditySnapshotAgeSeconds?: number | null;
 }
 
 export function mean(xs: number[]): number | null {
@@ -83,6 +110,9 @@ export function computeFeatures(
   const snapAt = (ts: number): SnapshotRow | undefined => {
     let lo = 0, hi = snaps.length - 1, ans: SnapshotRow | undefined;
     while (lo <= hi) { const mid = (lo + hi) >> 1; if (snaps[mid].timestamp <= ts) { ans = snaps[mid]; lo = mid + 1; } else hi = mid - 1; }
+    // Stale snapshot = no observation (H-3): reserves from weeks/years
+    // ago must not gate a signal or define a liquidity band today.
+    if (ans && ts - ans.timestamp > SNAPSHOT_MAX_AGE_SECONDS) return undefined;
     return ans;
   };
   // Sliding baseline over prior distinct periods inside the calendar window.
@@ -107,6 +137,28 @@ export function computeFeatures(
     const vlr = vlrOf[i];
     const vlrBaseline = vlrCount > 0 ? vlrSum / vlrCount : null;
     const vlrAccel = vlr !== null && vlrBaseline !== null && vlrBaseline > 0 ? vlr / vlrBaseline : null;
+    // Baseline aggregates over the exact baseline candle set (winLo..i-1):
+    // mean close (prospective candidate), volume/price pre-trends
+    // (matched-control covariates). Same vintage as volumeBaseline.
+    let baselineMeanClose: number | null = null;
+    let baselineVolumeTrend: number | null = null;
+    let baselinePriceTrendPct: number | null = null;
+    if (baselineCount > 0) {
+      let closeSum = 0;
+      for (let j = winLo; j < i; j++) closeSum += candles[j].close;
+      baselineMeanClose = closeSum / baselineCount;
+      baselinePriceTrendPct = candles[winLo].close > 0
+        ? (candles[i - 1].close / candles[winLo].close - 1) * 100 : null;
+      if (baselineCount >= 4) {
+        const half = Math.floor(baselineCount / 2);
+        let first = 0, second = 0;
+        for (let j = winLo; j < winLo + half; j++) first += candles[j].volume;
+        for (let j = i - half; j < i; j++) second += candles[j].volume;
+        const m1 = first / half, m2 = second / half;
+        baselineVolumeTrend = m1 > 0 && m2 > 0 ? Math.log(m2 / m1) : null;
+      }
+    }
+    const snap = snapAt(c.timestamp);
     out.push({
       timestamp: c.timestamp,
       open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume,
@@ -118,6 +170,8 @@ export function computeFeatures(
       baselineSpanSeconds: baselineCount > 0 ? candles[i - 1].timestamp - candles[winLo].timestamp + periodSeconds : null,
       vlr, vlrBaseline, vlrAccel,
       completeness: completenessRatio(candles, i, baselinePeriods, periodSeconds),
+      baselineMeanClose, baselineVolumeTrend, baselinePriceTrendPct,
+      liquiditySnapshotAgeSeconds: snap ? c.timestamp - snap.timestamp : null,
     });
     volSum += c.volume;
     if (vlr !== null) { vlrSum += vlr; vlrCount++; }

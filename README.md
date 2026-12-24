@@ -22,31 +22,31 @@ Market Atlas discovers overlooked Solana pools, reconstructs their trading histo
 4. **Evaluate** — what happened after similar events: 7d/14d windows (daily) and 24h/72h windows (hourly) labelled `SURVIVED` / `DEAD_END` / `INCONCLUSIVE` under **atlas-eval/2.0.0**: post-event mean volume must be ≥ the pre-event baseline mean AND ≥ the $500 floor, plus the latest observed liquidity ≥ $1,000 where observed. The same ruler applies to signal, ordinary, and price-moved-spike control episodes alike (the legacy ≤1.4.0 ruler — % of event volume — is kept versioned in the DB, schema v6, and is not comparable). Missing data is `INCONCLUSIVE`, never `DEAD_END`; a price rise alone is never `SURVIVED`.
 5. **Report** — deterministic Markdown Field Reports from stored evidence, plus optional LLM narration validated number-by-number against the deterministic payload, with automatic fallback. Any signal can be **replayed** from point-in-time data only — no look-ahead — to prove the detection was knowable at the time.
 
-## Live data (as of 24 Dec 2026, ~13:45 WIB, v1.7.0 Phase 0 honesty readout; packaging-time figures were 14 Dec)
+## Live data (as of 24 Dec 2026, ~21:15 WIB, v1.8.0 statistical-validity honesty readout)
 
-The database accumulates continuously via a 6-hourly scan. At the readout (`atlas honesty`, stored data only):
+The database accumulates continuously via a 6-hourly scan. At the readout (`atlas honesty`, stored data only; live DB backed up first to `data/backups/market-atlas-20261224T141100Z.db`, integrity ok; evaluate added 14 newly-elapsed windows, 0 label flips, legacy rows byte-identical):
 
 | Metric | Value |
 |---|---:|
-| Pools tracked | 177 |
-| Candles stored | 78,107 (8,018 daily + 70,089 hourly) |
-| Liquidity snapshots | 1,955 |
-| Signals detected | 2,083 (141 daily in 105 episodes + 1,942 hourly in 460 episodes) |
-| Stored outcome rows | 7,992 (versioned by evaluation ruler, incl. legacy ≤1.4.0 rows; elapsed windows missing an outcome: 0) |
-| VLR states | PASS=147 · FAIL=0 · UNAVAILABLE=1,936 (VLR-acceleration coverage 147/2,083, 7.1%; UNAVAILABLE = no liquidity snapshot at/before the event, gate skipped, not passed) |
-| Field Reports stored | 12 |
-| Raw API responses preserved | 1,000 (retention cap) |
+| Pools tracked | 179 |
+| Candles stored | 78,309 (8,021 daily + 70,288 hourly) |
+| Liquidity snapshots | 1,991 |
+| Signals detected | 2,083 (141 daily in 105 chained episodes + 1,942 hourly in 460) |
+| Stored outcome rows | 8,028 (3,996 legacy atlas-eval/1.4.0 + 4,032 atlas-eval/2.0.0; elapsed windows missing an outcome: 0) |
+| VLR states | PASS=147 · FAIL=0 · UNAVAILABLE=1,936 (coverage 7.1%; UNAVAILABLE = no fresh (<=7d) liquidity snapshot at/before the event, gate skipped, not passed) |
 
-**Phase 0 survival headline (atlas-eval/2.0.0, episode-clustered, recomputed same-ruler for all three groups): the signal beats ordinary candles but does NOT beat price-moved spikes — price-stillness adds no demonstrated value beyond the volume spike; the edge is the spike.**
+**Spike-detector acknowledgement: `UNUSUAL_TURNOVER` is a volume-spike detector. The price-stillness condition has no demonstrated added value beyond the volume spike itself; the edge, if any, is the spike. Headline comparator is therefore price-moved spikes. Lift vs ordinary candles is NON-HEADLINE: the pre-event-baseline ruler mechanically favours spike-selected groups (selecting event/baseline >= 3 selects depressed baselines), +22.4pp under a stationary-null oracle with no post effect at all.**
 
-| Window | Signal episodes | Ordinary episodes | Price-moved-spike episodes | Lift vs ordinary (pool-cluster bootstrap 95% CI) | Lift vs price-moved |
-|---|---:|---:|---:|---:|---:|
-| Daily 7d | 78.0% (n=100/105) | 46.2% (n=39/40) | 81.9% (n=116/123) | +31.8pp [+11.2 to +54.2] | −3.9pp [−12.6 to +5.2] |
-| Daily 14d | 78.1% (n=96/105) | 35.9% (n=39/40) | 76.8% (n=99/123) | +42.2pp [+24.1 to +59.5] | +1.4pp [−9.0 to +10.6] |
-| Hourly 24h | 49.8% (n=442/460) | 36.8% (n=57/64) | 62.1% (n=224/232) | +12.9pp [−1.2 to +27.8] | −12.3pp [−20.5 to −3.7] |
-| Hourly 72h | 48.2% (n=419/460) | 30.9% (n=55/64) | 57.4% (n=209/232) | +17.3pp [+4.2 to +30.6] | −9.2pp [−17.3 to −1.2] |
+Estimand (v1.8.0, all groups symmetric): onset outcome of non-overlapping episodes separated by >= the evaluation window; ordinary controls sampled deterministically across calendar time (no dense chaining — v1.7.x ordinary episodes collapsed to ~the first eligible candle per pool, which is why the v1.7.0 ordinary numbers are superseded). Primary estimand predeclared: headline lift at the longest window.
 
-Reading it plainly: vs ordinary, daily lift CIs exclude 0 at both windows and hourly 72h does too (hourly 24h +12.9pp includes 0); vs price-moved spikes, daily lifts straddle 0 (−3.9 / +1.4pp) and hourly lifts are negative with CIs excluding 0 (−12.3 / −9.2pp). Matched controls (same pool, ≤30d, same liquidity/age band where known, min separation = longest window) agree in direction: vs ordinary +61.8/+64.7pp daily and +31.3/+39.1pp hourly (CIs exclude 0, but match rates are low — 35.2% daily, 12.4% hourly — so matched lift describes the matched subset only); vs price-moved −7.7/+12.9pp daily (CIs include 0) and −12.4/−14.2pp hourly (CIs exclude 0). Walk-forward median splits and VLR/liquidity/age strata are printed by `atlas honesty`; validation splits are labelled INSUFFICIENT SAMPLE under the minimum-sample policy (≥30 conclusive episodes/side + ≥10 pools) and are not headlined. **Selection bias: pools enter from GeckoTerminal trending/new lists, so every rate here is conditional survival among pools visible enough to be discovered; pools that died before ever trending are never observed. Do not read these as survival among all Solana pools.** These are measurements of what happened after past events under the stated rules — not predictions, not BUY/SELL. Run `atlas honesty` for the full readout.
+| Window | Signal | Price-moved spike (headline comparator) | HEADLINE lift vs price-moved (pool-cluster CI; time-block CI) | Ordinary (non-headline) | Raw lift vs ordinary (mechanically biased) | Matched vs ordinary (selection-adjusted) |
+|---|---:|---:|---:|---:|---:|---:|
+| Daily 7d | 78.0% (n=100, pools=35) | 81.8% (n=137, pools=47) | -3.8pp [-12.0 to +4.8]; [-12.1 to +4.8] | 36.4% (n=868 sampled eps) | +41.6pp | +20.0pp (55 pairs, match 55.0%) |
+| Daily 14d (primary) | 80.2% (n=86, pools=34) | 76.9% (n=104, pools=43) | **+3.3pp [-6.4 to +13.9]; [-5.3 to +15.8]** | 41.1% (n=426) | +39.2pp | +11.1pp (36 pairs, match 41.9%, CI includes 0) |
+| Hourly 24h | 49.9% (n=443, pools=52) | 60.8% (n=232, pools=56) | -10.9pp [-19.2 to -2.7]; [-16.9 to -4.4] (both exclude 0) | 29.4% (n=1,820) | +20.5pp | -3.9pp (357 pairs, CI includes 0) |
+| Hourly 72h (primary) | 49.3% (n=270, pools=51) | 57.1% (n=161, pools=51) | **-7.9pp [-16.2 to +0.7]; [-14.9 to -0.4]** | 32.9% (n=593) | +16.4pp | +0.0pp (138 pairs, CI includes 0) |
+
+Reading it plainly: daily headline lift straddles 0 at both windows; hourly headline lift is negative (24h both CIs exclude 0). Selection-adjusted matched-vs-ordinary lift is ~0 hourly and positive-but-wide daily on a 42-55% matched subset with residual imbalance (max |SMD| post 0.55-0.58; daily liquidity is entirely unknown-band) — it is not a headline. Ordinary sensitivity (2x separation / phase-shifted) moves ordinary rates by a few pp, not the conclusion. Temporal holdout (frozen cutoff 2026-12-01, purge/embargo): daily validation INSUFFICIENT (n=5/0); hourly validation headline -8.8pp (24h) / -6.4pp (72h). **Prospective candidate (frozen 2026-12-24): daily spike + close above baseline mean close vs plain daily spikes, episodes on/after 2026-12-25 UTC only — currently n=0/0, INSUFFICIENT, never headlined before >=30 conclusive/side + >=10 pools/side with cluster CI (`atlas prospective`).** **Selection bias: pools enter from GeckoTerminal trending/new lists, so every rate here is conditional survival among pools visible enough to be discovered; pools that died before ever trending are never observed.** Measurements of the past under stated rules — not predictions, not BUY/SELL. Run `atlas honesty` for the full readout (balance tables, common support, strata, multiplicity count).
 
 ## How CoinGecko data is used
 
@@ -66,14 +66,14 @@ One discovery-phase finding shaped the design: **OHLCV carries no historical liq
 - **CLI-first** (`atlas` commands below, all `--json`-capable), minimalist **read-only web dashboard** secondary (`atlas serve`, GET-only API over stored data).
 - **Deterministic core**: detection, matching, evaluation, confidence intervals, and replay are pure functions of stored data + `atlas.config.json` thresholds. Engine/evaluation versions are stamped on every signal/outcome.
 - **LLM as narrator only**: receives a compact validated JSON payload (≤12,000 chars, no raw candles); output is validated against payload numbers (no invented figures, no BUY/SELL, no accumulation claims, six required sections); any failure falls back to the deterministic report and records why.
-- **156 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, Phase 0 statistics (matched controls, cluster bootstrap, walk-forward, strata), and clean-clone demo tests.
+- **169 tests** (`node:test`), including audit-regression, migration, timeframe-isolation, statistical-validity oracles (stationary-null known-truth, optimal matching, frozen holdout, prospective tracker), and clean-clone demo tests.
 
 ## Quick start
 
 ```bash
 node --version   # >= 24 (uses built-in node:sqlite, no native deps)
 npm ci
-npm test         # build + 156 tests
+npm test         # build + 169 tests
 npm run demo     # reproducible demo: rebuilds DB from shipped data/raw, no API key needed
 npm run build
 node dist/src/cli.js init
@@ -85,7 +85,8 @@ node dist/src/cli.js replay <signal-id>        # point-in-time reconstruction pr
 node dist/src/cli.js report <signal-id>        # deterministic Field Report
 node dist/src/cli.js serve                     # read-only dashboard at http://127.0.0.1:3000
 node dist/src/cli.js status
-node dist/src/cli.js honesty                    # VLR states, 3-group matched controls, bootstrap CIs, walk-forward, strata, selection bias, limits
+node dist/src/cli.js honesty                    # headline vs price-moved spikes, matched controls + balance, pool/time-block CIs, frozen holdout, strata, prospective, limits
+node dist/src/cli.js prospective                # frozen prospective candidate tracker (INSUFFICIENT until its bar)
 node dist/src/cli.js backup                     # VACUUM INTO data/backups/, integrity-checked
 node dist/src/cli.js ingest <pool-address> --timeframe hour
 node dist/src/cli.js excavate <pool-address> --timeframe hour
@@ -99,7 +100,7 @@ See [DEMO.md](DEMO.md) for the guided demo, [docs/METHODOLOGY.md](docs/METHODOLO
 - Signals mean *unusual turnover* — volume far above baseline with a small price move. That is **not** evidence of accumulation and says nothing about buyer/seller dominance; OHLCV alone cannot show that, and the reports say so.
 - No price prediction, no BUY/SELL, no trading. Survival rates describe the past under explicit rules, with Wilson CIs and sample sizes attached.
 - Missing data is never fabricated: incomplete history fails completeness gates or yields `INCONCLUSIVE`; historical liquidity is `null`, not estimated.
-- Signals cluster in episodes (1,942 hourly signals = 460 episodes, 141 daily = 105 episodes at 24 Dec 2026 ~13:45 WIB); all Phase 0 groups (signal / ordinary / price-moved spike) are episode-clustered and lift CIs are pool-cluster bootstraps (seed 20261224, 2000 reps). Under the fair pre-event-baseline ruler the signal beats ordinary candles but not price-moved spikes (see Live data) — the old "null beats signal" result was partly the legacy ruler's mechanical bias. Similarity scores are explainable but low-information, and are flagged as such.
+- `UNUSUAL_TURNOVER` is a **volume-spike detector**: price-stillness is unproven (headline lift vs price-moved spikes ~zero daily, negative hourly — see Live data). Ordinary-candle lift is non-headline because the baseline ruler mechanically favours spike-selected groups (+22.4pp stationary-null oracle). All groups use symmetric non-overlapping episodes (separation >= window); lift CIs are pool-cluster bootstraps (seed 20261224, 2000 reps) with a time-block sensitivity CI; "excludes 0" requires both. Similarity scores are explainable but low-information, and are flagged as such.
 - Selection bias: pools are discovered via trending/new lists, so survival is conditional on discovery — pools that died before trending are never observed.
 - Trending/new pools are often only days old; minimum-history gates skip them honestly instead of inventing history.
 
@@ -124,8 +125,9 @@ Market Atlas was started on **10 Dec 2026** for the Superteam × CoinGecko Long 
 | `atlas replay <signal-id>` | Reconstruct a signal from point-in-time data only |
 | `atlas report <signal-id> [--llm] [--out file]` | Field Report (deterministic Markdown, or LLM-narrated with `--llm`) |
 | `atlas serve [--port N] [--host H]` | Read-only web dashboard (default http://127.0.0.1:3000) |
-| `atlas status [--timeframe day\|hour]` | Ingestion + database health, per-timeframe breakdown, Phase 0 three-group control survival |
-| `atlas honesty` | One-screen honesty readout: counts, VLR states/coverage, unevaluated signals, signal vs ordinary vs price-moved-spike episodes, matched lift, pool-cluster bootstrap CIs, walk-forward, strata, selection bias, limits |
+| `atlas status [--timeframe day\|hour]` | Ingestion + database health, per-timeframe breakdown, headline (vs price-moved) control survival |
+| `atlas honesty` | One-screen honesty readout: counts, VLR states/coverage, headline lift vs price-moved spikes, non-headline ordinary + sensitivity, matched lift with balance/common support, pool-cluster + time-block CIs, frozen-cutoff holdout, strata, prospective candidate, selection bias, limits |
+| `atlas prospective` | Frozen prospective candidate tracker (daily spike + close above baseline mean close vs plain spikes, episodes on/after 2026-12-25 UTC; INSUFFICIENT, no numeric lift, until >=30 conclusive/side + >=10 pools/side) |
 | `atlas backup [dest-dir]` | Consistent SQLite backup (VACUUM INTO + integrity check, default `data/backups/`) |
 | `atlas export <signal-id> [--out file]` | Evidence as JSON (default) or Markdown (`.md` out) |
 
@@ -153,10 +155,10 @@ SQLite (`data/market-atlas.db`, **schema v6**, migrations in `src/db.ts`, canoni
 ### Known limitations
 
 - Survival (atlas-eval/2.0.0) requires post-event mean volume ≥ pre-event baseline mean AND ≥ the $500 floor, plus latest observed liquidity ≥ $1,000 where observed. Legacy-ruler outcomes (≤1.4.0, % of event volume) remain stored versioned (schema v6) and are not comparable to 2.0.0 rates.
-- Price-stillness has no demonstrated added value: signal episodes do not beat price-moved-spike episodes (daily CIs include 0, hourly negative excluding 0, matched hourly also negative — see Live data). The demonstrated edge is the volume spike vs ordinary candles, conditional on discovery (selection bias).
+- Price-stillness has no demonstrated added value: this is a volume-spike detector (daily headline lift vs price-moved spikes straddles 0, hourly negative — see Live data). Raw lift vs ordinary candles is mechanically biased upward by the baseline ruler (+22.4pp under a stationary null) and is never headlined; selection-adjusted matched-vs-ordinary is ~0 hourly, positive-but-wide on a small matched subset daily.
 - VLR is UNAVAILABLE for most historical signals (1,936/2,083 at 24 Dec 2026) unless a liquidity snapshot existed at or before the event; snapshots accumulate over real operation. Coverage/states in the Live data table are dated — run `atlas honesty` for current.
-- Matched controls match same pool + ≤30d + liquidity/age band where known, with min separation = longest window; unmatched signals are excluded from matched lift and reported via match rate (as low as 12.4% hourly vs ordinary). Regime is proxied by time proximity only — no market-regime series exists in stored data yet. Episodes from one pool/regime still correlate despite episode clustering + pool-cluster bootstrap.
-- Minimum-sample policy: lifts with <30 conclusive episodes per side or <10 pools are labelled INSUFFICIENT and must not be headlined (current walk-forward validation splits are).
+- Matched controls: optimal (not greedy) assignment within exact liquidity/age strata (unknown only matches unknown, never claimed same-band; snapshots older than 7d are unknown), calipers on baseline volume/accel/pre-trend, volatility balanced and reported, <=30d apart, same-pool controls separated by > baseline+window. Pre/post balance (SMD), match/discard rates and common support are printed; matched lift describes the matched subset only, and residual imbalance remains (daily max |SMD| post ~0.55). Regime is proxied by time proximity + time-block CI only — no market-regime series exists in stored data yet.
+- Minimum-sample policy: lifts with <30 conclusive episodes per side or <10 pools per side are INSUFFICIENT, the lift is not printed numerically, and strata below the same bar print no rate. Multiplicity is counted per window; only the predeclared primary (headline, longest window) is headlineable.
 - Hourly history caps at ~1000 candles/pool (~41 days); pools younger than 169 hours cannot be excavated hourly.
 
 ### Layout
@@ -171,13 +173,17 @@ examples/     live evidence + Field Reports (signal #1: deterministic + LLM-narr
 migrations/   001_initial_schema.sql, 002_hourly_timeframe.sql, 003_excavation_log.sql, 004_outcome_fingerprint.sql, 005_excavation_candle_fingerprint.sql, 006_versioned_outcomes.sql
 ```
 
-### Acceptance status (2026-12-24, Phase 0 statistical foundation v1.7.0)
+### Acceptance status (2026-12-24, statistical-validity round v1.8.0)
 
-Phase 0 (GPT-review roadmap): atlas-eval/2.0.0 pre-event-baseline ruler (post-event mean ≥ pre-event baseline AND ≥$500 floor, liquidity rule kept; legacy outcomes versioned, schema v6), three episode-clustered groups (signal / ordinary / price-moved spike), matched controls (same pool, ≤30d, same liquidity/age band where known, min separation = longest window), pool-cluster bootstrap lift CIs (seed 20261224, 2000 reps), walk-forward median split, VLR/liquidity/age strata, minimum-sample policy (≥30 conclusive episodes/side + ≥10 pools else INSUFFICIENT), compare point-in-time by default (`--retrospective` labelled), matchPatterns ≥3 shared features + missingness penalty, baseline contract (nearest N valid prior candles, stored timestamps/span, calendar completeness), VLR states PASS/FAIL/UNAVAILABLE. Live headline (24 Dec 2026 ~13:45 WIB, see Live data): signal beats ordinary (daily +31.8/+42.2pp, CIs exclude 0; hourly +12.9pp CI includes 0 / +17.3pp excludes 0) but does NOT beat price-moved spikes (daily −3.9/+1.4pp, CIs include 0; hourly −12.3/−9.2pp, CIs exclude 0; matched hourly also negative) — price-stillness adds no demonstrated value beyond the volume spike; the edge is the spike. Selection bias stands. Tests: 156. Local only, not pushed (awaiting operator go-ahead).
+Re-audit of v1.7.1 (`b4d68f2`, REJECT: Phase 0 claims failed known-truth oracles) fixed by mechanism: ordinary controls are non-overlapping sampled episodes across calendar time (H-1 dense-chaining collapse removed, sensitivity shown); headline comparator is price-moved spikes everywhere, ordinary lift demoted with quantified mechanical bias (+22.4pp stationary-null oracle, reproduced in-suite with ~zero adjusted/headline lift) (H-2); matched controls are optimal assignment with exact unknown strata, 7d snapshot recency, pre/post balance + common-support reporting (H-3); symmetric estimand, same-pool separation > baseline+window, time-block CI sensitivity, per-side pool gates + degenerate-CI handling, frozen-cutoff holdout with purge/embargo (replaces median-split walk-forward), compare outcomes hidden until elapsed by target time, single baseline vintage + future-`ingested_at` clamp, VLR-FAIL spikes in no control group, controls from all candle pools, multiplicity/insufficient-lift/strata gates, ruler as a function of stamped evaluation version everywhere, web overview ruler-filtered. Function upgrade: spike-detector acknowledgement on every surface; prospective candidate tracker frozen 2026-12-24 (episodes on/after 2026-12-25 UTC, INSUFFICIENT at n=0, never headline before its bar). Live headline (24 Dec 2026 ~21:15 WIB, backup first, 0 label flips, legacy byte-identical): daily 14d +3.3pp (CIs include 0), hourly 72h -7.9pp; ordinary demoted. Tests: 169/169, 0 skipped. Local only, not pushed (awaiting operator go-ahead). Validator residuals A-3/A-5/A-6/A-8/A-9 remain accepted by the operator and untouched.
+
+### Acceptance status (2026-12-24, Phase 0 statistical foundation v1.7.0; superseded statistically by v1.8.0 above)
+
+Phase 0 (GPT-review roadmap): atlas-eval/2.0.0 pre-event-baseline ruler (post-event mean ≥ pre-event baseline AND ≥$500 floor, liquidity rule kept; legacy outcomes versioned, schema v6), three episode-clustered groups (signal / ordinary / price-moved spike), matched controls (same pool, ≤30d, same liquidity/age band where known, min separation = longest window), pool-cluster bootstrap lift CIs (seed 20261224, 2000 reps), walk-forward median split, VLR/liquidity/age strata, minimum-sample policy (≥30 conclusive episodes/side + ≥10 pools else INSUFFICIENT), compare point-in-time by default (`--retrospective` labelled), matchPatterns ≥3 shared features + missingness penalty, baseline contract (nearest N valid prior candles, stored timestamps/span, calendar completeness), VLR states PASS/FAIL/UNAVAILABLE. Live headline (24 Dec 2026 ~13:45 WIB, see Live data): signal beats ordinary (daily +31.8/+42.2pp, CIs exclude 0; hourly +12.9pp CI includes 0 / +17.3pp excludes 0) but does NOT beat price-moved spikes (daily −3.9/+1.4pp, CIs include 0; hourly −12.3/−9.2pp, CIs exclude 0; matched hourly also negative) — price-stillness adds no demonstrated value beyond the volume spike; the edge is the spike. Selection bias stands. Tests: 156. Pushed to GitHub 2026-12-24 (v1.7.1 head `b4d68f2`); ordinary-episode and matched numbers in this paragraph are superseded by v1.8.0 (dense-chaining collapse + mechanical bias, see above).
 
 ### Previously (2026-12-24, validator residual fix v1.6.1)
 
-Re-audit of v1.6.0 (`8dbff0f`, PASS WITH WARNINGS, no HIGH; data-integrity family closed) residuals fixed at mechanism level: LLM validator V-1..V-6 (headings judged like body, non-Latin scripts fail closed, payload strings never seed vocabulary/numbers — identifiers only in subject position, percents/fractions trace to their semantic role only, double/twice/triple trace to observed acceleration, threshold citation requires threshold syntax not proximity), plus LOWs (stale label marked on every human surface incl. LLM payload, revision recency monotonic within finality class, excavation coverage candle fingerprint schema v5, rebuild filename calendar/future validation, hash-bound raw manifest, no-skip gate on runner counts). Tests: 149/149 pass, 0 skipped/todo. Not yet pushed to GitHub (awaiting operator go-ahead). Under the then-current legacy ruler the null baseline beat the signal at every window (superseded by the v1.7.0 fair-ruler readout above); thresholds untouched.
+Re-audit of v1.6.0 (`8dbff0f`, PASS WITH WARNINGS, no HIGH; data-integrity family closed) residuals fixed at mechanism level: LLM validator V-1..V-6 (headings judged like body, non-Latin scripts fail closed, payload strings never seed vocabulary/numbers — identifiers only in subject position, percents/fractions trace to their semantic role only, double/twice/triple trace to observed acceleration, threshold citation requires threshold syntax not proximity), plus LOWs (stale label marked on every human surface incl. LLM payload, revision recency monotonic within finality class, excavation coverage candle fingerprint schema v5, rebuild filename calendar/future validation, hash-bound raw manifest, no-skip gate on runner counts). Tests: 149/149 pass, 0 skipped/todo. Pushed to GitHub 2026-12-24 (included in `b4d68f2`). Under the then-current legacy ruler the null baseline beat the signal at every window (superseded by the v1.7.0 fair-ruler readout above); thresholds untouched.
 
 ### Previously (2026-12-24, residual fix v1.6.0)
 

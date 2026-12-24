@@ -5,7 +5,7 @@ import { getOutcomes, getPoolById, getSignalById, parseEvidence } from "./db.js"
 import { formatOutcomeLabel } from "./engine.js";
 import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
-import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE } from "./stats.js";
+import { timeframePopulationStats, formatPopulationStats, SELECTION_BIAS_NOTE, SPIKE_DETECTOR_NOTE } from "./stats.js";
 
 /**
  * Deterministic Markdown Field Report. No LLM, no invented numbers:
@@ -103,7 +103,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
     lines.push("Each window above is one observation of THIS signal; windows are not pooled into a survival rate (that would mix horizons). Population rates below are the defensible aggregate.");
   }
   lines.push("");
-  lines.push(`Population context (${tf}, episode-clustered signal vs ordinary and price-moved-spike controls, matched lift with pool-cluster bootstrap CI, recomputed under ${config.evaluationVersion}):`);
+  lines.push(`Population context (${tf}, non-overlapping episodes; HEADLINE comparator price-moved spikes, ordinary lift non-headline/mechanically biased; matched lift with balance, pool-cluster + time-block CIs, recomputed under ${config.evaluationVersion}):`);
   for (const l of formatPopulationStats(timeframePopulationStats(db, config, tf, Math.floor(Date.now() / 1000)))) lines.push(`- ${l}`);
   lines.push("");
   lines.push("## 5. Evidence Supporting the Finding");
@@ -117,6 +117,7 @@ export function buildFieldReport(db: DatabaseSync, signalId: number, config: Atl
   lines.push("");
   lines.push("- Historical liquidity is not available from OHLCV backfill; VLR is null unless a liquidity snapshot was recorded at or before the event. Do not read a VLR into this report where none is stated.");
   lines.push("- A high historical survival rate is not a prediction guarantee; sample sizes here are small and the market regime may differ.");
+  lines.push(`- ${SPIKE_DETECTOR_NOTE}`);
   lines.push(`- ${SELECTION_BIAS_NOTE}`);
   lines.push("- This report makes no BUY/SELL recommendation and no prediction. It describes what was observed and what happened after similar past events, nothing more.");
   for (const n of replay.notes) lines.push(`- ${n}`);

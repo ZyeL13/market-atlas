@@ -18,11 +18,11 @@ import { generateFieldReport, resolveLlmProvider } from "./llm.js";
 import { evaluatePendingOutcomesDetailed, isStoredOutcomeStale } from "./evaluate.js";
 import { isFinalPeriod } from "./timeframe.js";
 import { serveAtlas } from "./web.js";
-import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, SELECTION_BIAS_NOTE } from "./stats.js";
+import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, prospectiveCandidateStats, formatProspectiveStats, SELECTION_BIAS_NOTE } from "./stats.js";
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.7.0 (Phase 0 statistical foundation: pre-event-baseline ruler, matched controls, cluster bootstrap; engine 1.6.0, eval 2.0.0, schema v6)";
+const VERSION = "market-atlas 1.8.0 (statistical-validity round: headline vs price-moved spikes, non-overlapping ordinary sampling, optimal matched controls with balance, time-block CI, frozen holdout, prospective candidate tracker; spike-detector acknowledgement; engine 1.7.0, eval 2.0.0, schema v6)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; retrospective: boolean; }
 
@@ -166,8 +166,9 @@ async function main(): Promise<void> {
       `  replay <signal-id>      Reconstruct a signal using point-in-time data only\n` +
       `  report <signal-id> [--llm]  Generate a Field Report (deterministic Markdown, or LLM-narrated with --llm)\n` +
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
-      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + Phase 0 control-group survival)\n` +
-      `  honesty                 One-screen honesty readout: coverage, VLR states, matched controls, walk-forward, selection bias, limits\n` +
+      `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + headline control-group survival)\n` +
+      `  honesty                 One-screen honesty readout: headline lift vs price-moved spikes, matched controls + balance, holdout, prospective candidate, selection bias, limits\n` +
+      `  prospective             Prospective candidate tracker (frozen 2026-12-24; daily spike + close above baseline mean close vs plain spikes, post-2026-12-24 episodes only)\n` +
       `  backup [dest-dir]       Consistent SQLite backup (VACUUM INTO + integrity check; default <db-dir>/backups)\n` +
       `  repair [--timeframe day|hour]  Re-fetch OHLCV for pools with frozen partial candles, re-excavate + re-evaluate\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
@@ -179,11 +180,11 @@ async function main(): Promise<void> {
 
   const COMMANDS: Record<string, number> = {
     init: 0, scan: 0, ingest: 1, excavate: 1, compare: 1, evaluate: 0, replay: 1,
-    report: 1, serve: 0, status: 0, honesty: 0, backup: 1, repair: 0, export: 1,
+    report: 1, serve: 0, status: 0, honesty: 0, prospective: 0, backup: 1, repair: 0, export: 1,
   };
   if (!(cmd in COMMANDS)) fail(`unknown command: ${cmd} (run 'atlas help')`);
   if (positional.length > COMMANDS[cmd]) fail(`${cmd} takes at most ${COMMANDS[cmd]} argument(s), got: ${positional.join(" ")}`);
-  const READ_ONLY = new Set(["compare", "replay", "status", "honesty", "serve", "export"]);
+  const READ_ONLY = new Set(["compare", "replay", "status", "honesty", "prospective", "serve", "export"]);
   const db = openDb(config, { readOnly: READ_ONLY.has(cmd) });
   const client = new GeckoTerminalClient(config, db);
 
@@ -393,7 +394,7 @@ async function main(): Promise<void> {
         `Market Atlas status — DB: ${dbPathLabel(config)}\n` +
         Object.entries(stats).map(([k, v]) => `  ${k}: ${v}`).join("\n") +
         `\nBy timeframe:\n  candles: day=${byTimeframe.candles.day}, hour=${byTimeframe.candles.hour}\n  signals: day=${byTimeframe.signals.day}, hour=${byTimeframe.signals.hour}` +
-        `\nSurvival (Phase 0 episode groups vs controls, matched lift + cluster CI):\n` +
+        `\nSurvival (headline vs price-moved spikes; ordinary non-headline; matched lift + balance + pool/time-block CIs):\n` +
         shownTfs.flatMap((tf) => formatPopulationStats(population[tf])).map((l) => `  ${l}`).join("\n") +
         `\n${SELECTION_BIAS_NOTE}` +
         `\nLatest signals${flags.timeframe ? ` (${flags.timeframe})` : ""}:\n${latest.length ? latest.map((s) => `  #${s.id} ${s.signal_type} [${s.timeframe}] ${dateStr(s.detected_at, s.timeframe)}`).join("\n") : "  (none)"}`);
@@ -402,6 +403,11 @@ async function main(): Promise<void> {
     case "honesty": {
       const report = honestyReport(db, config, Math.floor(Date.now() / 1000));
       emit(flags, report, formatHonestyReport(report));
+      break;
+    }
+    case "prospective": {
+      const prospective = prospectiveCandidateStats(db, config, Math.floor(Date.now() / 1000));
+      emit(flags, prospective, formatProspectiveStats(prospective).join("\n"));
       break;
     }
     case "backup": {

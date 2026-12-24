@@ -18,7 +18,7 @@ Market Atlas is deterministic market intelligence: DISCOVER → EXCAVATE → COM
 
 ## 1:40–2:20 — Compare + evaluate
 
-`atlas compare 1` shows 10 historical matches with similarity scores and a written explanation for each (top: 2026-10-02, similarity 0.680; VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` evaluates all outcome windows in the rebuilt DB (1,051 at measurement time, growing as windows elapse) under the configured evaluation version with input fingerprints (atlas-eval/2.0.0 since v1.7.0: post-event mean volume ≥ pre-event baseline mean, plus the $500 floor; exact labels/counts are printed by the script and grow as windows elapse).
+`atlas compare 1` shows 10 historical matches with similarity scores and a written explanation for each (top match similarity is printed by the script (0.680 when last measured; it shifts as windows elapse and matches re-rank — do not quote it as a constant); VLR excluded because no liquidity snapshot existed — not imputed). `atlas evaluate` evaluates all outcome windows in the rebuilt DB (1,051 at measurement time, growing as windows elapse) under the configured evaluation version with input fingerprints (atlas-eval/2.0.0 since v1.7.0: post-event mean volume ≥ pre-event baseline mean, plus the $500 floor; exact labels/counts are printed by the script and grow as windows elapse).
 
 ## 2:20–2:45 — Replay
 

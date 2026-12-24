@@ -96,7 +96,7 @@ test("v1.5 stats: null liquidity, off-grid, null pools, same-rules lift", () => 
     { id: 1, pool_id: 1, timestamp: T0 + 31 * DAY, liquidity_usd: 10, volume_24h: null, price_usd: null, source: "t", ingested_at: "2100-01-01T00:00:00Z" },
     { id: 2, pool_id: 1, timestamp: T0 + 32 * DAY, liquidity_usd: null, volume_24h: null, price_usd: null, source: "t", ingested_at: "2100-01-01T00:00:00Z" },
   ];
-  const ev = evaluateOutcome(T0 + 30 * DAY, 5000, after, snaps, 7, DEFAULT_CONFIG);
+  const ev = evaluateOutcome(T0 + 30 * DAY, 5000, after, snaps, 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 1000 });
   assert.equal(ev.label, "DEAD_END");
   assert.ok(!ev.metrics.reason.includes("undefined"));
   // M-6: off-grid candles do not count toward completeness.
@@ -114,13 +114,14 @@ test("v1.5 stats: null liquidity, off-grid, null pools, same-rules lift", () => 
     const now = T0 + 60 * DAY;
     const stats = timeframePopulationStats(db, DEFAULT_CONFIG, "day", now);
     const w7 = stats.windows[0];
-    // Null only from pool A: eligible i=14..53 excl spike = 39 (not +B).
-    assert.equal(w7.nullBaseline.eligibleCandles, 39);
+    // v1.8.0 (A-12): controls come from ALL pools with candles, not only
+    // signal pools: A eligible i=14..53 excl spike = 39, B i=14..53 = 40.
+    assert.equal(w7.nullBaseline.eligibleCandles, 79);
     // Same-rules: raising floor moves BOTH raw and null.
     const strict = timeframePopulationStats(db, { ...DEFAULT_CONFIG, survivalMinVolumeUsd: 100000 }, "day", now);
     assert.equal(strict.windows[0].raw.survivalRate, 0);
     assert.equal(strict.windows[0].nullBaseline.survivalRate, 0);
-    assert.equal(strict.windows[0].liftPp, 0);
+    assert.equal(strict.windows[0].liftPp, null, "insufficient lift not printed numerically (A-13)");
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
