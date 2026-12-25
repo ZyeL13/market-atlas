@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG, rulerForEvaluationVersion, timeframeParams, type AtlasC
 import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -220,6 +220,38 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 `;
 
+/** Migration 007 — prospective enrollment registry (schema v7, v1.9.0):
+ * membership in the prospective candidate leg is fixed by an enrollment
+ * row created before the outcome window elapses, hashing the frozen
+ * rule+parameters and the exact baseline/event inputs. Backfilled or
+ * revised history can therefore never create/move/remove a counted
+ * episode silently (v1.8.0 re-audit H-2). Canonical copy in
+ * migrations/007_prospective_registry.sql. */
+export const MIGRATION_007 = `
+CREATE TABLE IF NOT EXISTS prospective_enrollments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  pool_address TEXT NOT NULL,
+  event_ts INTEGER NOT NULL,
+  arm TEXT NOT NULL CHECK (arm IN ('candidate','plainSpike')),
+  rule_hash TEXT NOT NULL,
+  params_json TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  provenance_ts INTEGER NOT NULL,
+  enrolled_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('enrolled','excluded')),
+  flag_reason TEXT,
+  UNIQUE (pool_id, event_ts, rule_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_prospective_enrollments_event ON prospective_enrollments(event_ts);
+`;
+export interface ProspectiveEnrollmentRow {
+  id: number; pool_id: number; pool_address: string; event_ts: number;
+  arm: "candidate" | "plainSpike"; rule_hash: string; params_json: string;
+  input_hash: string; provenance_ts: number; enrolled_at: number;
+  status: "enrolled" | "excluded"; flag_reason: string | null;
+}
+
 export interface PoolRow {
   id: number;
   network: string;
@@ -346,6 +378,7 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
     db.exec(MIGRATION_006);
     db.exec("PRAGMA foreign_keys = ON;");
   }
+  db.exec(MIGRATION_007);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());

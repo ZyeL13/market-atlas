@@ -20,7 +20,7 @@ import {
   sampleNonOverlapping, matchControlsOptimal, computeLiftStats, mulberry32,
   clusterBootstrapLiftCi, timeBlockBootstrapLiftCi, timeframePopulationStats,
   formatPopulationStats, honestyReport, formatHonestyReport,
-  HOLDOUT_CUTOFF_TS, PROSPECTIVE_CANDIDATE, type Observation,
+  HOLDOUT_CUTOFF_TS, PROSPECTIVE_CANDIDATE, enrollProspectiveEpisodes, type Observation,
 } from "../src/stats.js";
 import { FIXTURE_START_TS } from "./fixture.js";
 
@@ -129,7 +129,7 @@ test("v1.8 H-2 oracle: stationary null — headline ~zero, raw ordinary bias rep
     assert.equal(w7.liftVsOrdinary.headline, false);
     assert.ok((w7.liftVsOrdinary.liftPp ?? 0) > 10,
       `raw ordinary lift ${w7.liftVsOrdinary.liftPp}pp should reproduce mechanical bias`);
-    // Matched ordinary (selection-adjusted): ~zero, balance improves.
+    // Matched ordinary: ~zero under iid (but NOT selection-adjusted under AR — v1.9 demotion).
     assert.equal(w7.matchedVsOrdinary.sufficient, true);
     assert.ok(Math.abs(w7.matchedVsOrdinary.liftPp ?? 99) < 8,
       `matched ordinary lift ${w7.matchedVsOrdinary.liftPp}pp should be ~zero after adjustment`);
@@ -427,12 +427,15 @@ test("v1.8 B-2/B-3: web overview filters by ruler; LLM payload + replay stale on
     try {
       const port = (server.address() as { port: number }).port;
       const overview = await (await fetch(`http://127.0.0.1:${port}/api/overview`)).json() as {
-        survival: { totalSamples: number; survived: number };
+        survival?: unknown;
+        survivalByTimeframeWindow: { totalSamples: number; survived: number }[];
         survivalRuler: { evaluationVersion: string; ruler: string };
         spikeDetectorNote: string;
       };
-      assert.equal(overview.survival.totalSamples, 2);
-      assert.equal(overview.survival.survived, 2);
+      assert.equal(overview.survival, undefined, "v1.9 B-2: no pooled survival");
+      const cells = overview.survivalByTimeframeWindow;
+      assert.equal(cells.reduce((n: number, c: { totalSamples: number; survived: number }) => n + c.totalSamples, 0), 2);
+      assert.equal(cells.reduce((n: number, c: { totalSamples: number; survived: number }) => n + c.survived, 0), 2);
       assert.equal(overview.survivalRuler.evaluationVersion, "atlas-eval/2.0.0");
       assert.equal(overview.survivalRuler.ruler, "pre-event-baseline");
       assert.match(overview.spikeDetectorNote, /volume-spike detector/);
@@ -538,7 +541,7 @@ test("v1.8 B-4/B-5/C-3: leftover outcomes_new recovered, fingerprint ruler-scope
       });
       assert.equal(getOutcomes(migrated, 1).length, 2);
       const version = migrated.prepare("SELECT MAX(version) AS v FROM schema_version").get() as unknown as { v: number };
-      assert.equal(version.v, 6);
+      assert.equal(version.v, 7); // v1.9 schema v7 registry
     } finally { migrated.close(); }
   } finally { rmSync(dir2, { recursive: true, force: true }); }
 });
@@ -576,6 +579,8 @@ test("v1.8 prospective: frozen definition, pre-freeze episodes excluded, INSUFFI
     mkPool("PROSP-A", new Map([[-5, 1.05], [10, 1.05]]));
     mkPool("PROSP-B", new Map([[10, 0.99]]));
     const now = start + 40 * DAY;
+    // v1.9 registry: enrollment must happen before outcome elapses.
+    enrollProspectiveEpisodes(db, DEFAULT_CONFIG, start + 12 * DAY);
     const stats = timeframePopulationStats(db, DEFAULT_CONFIG, "day", now);
     const prospective = stats.prospective!;
     const w14 = prospective.windows.find((w) => w.windowPeriods === 14)!;

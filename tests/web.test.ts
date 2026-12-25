@@ -59,10 +59,11 @@ test("web: overview counts match the stored database exactly", async () => {
     assert.equal(o.signals, 2);
     assert.equal(o.outcomes, 4);
     assert.equal(o.candles, 120);
-    const survival = o.survival as { survived: number; deadEnd: number; inconclusive: number; survivalRate: number };
-    assert.equal(survival.survived, 2);
-    assert.equal(survival.deadEnd, 2);
-    assert.equal(survival.survivalRate, 0.5);
+    // B-2 (v1.9): no pooled survival — per timeframe+window cells only.
+    assert.equal(o.survival, undefined, "pooled survival must not be served");
+    const cells = o.survivalByTimeframeWindow as { timeframe: string; windowPeriods: number; survived: number; deadEnd: number; inconclusive: number; survivalRate: number }[];
+    assert.deepEqual(cells.map((c) => [c.timeframe, c.windowPeriods, c.survived, c.deadEnd, c.survivalRate]),
+      [["day", 7, 1, 1, 0.5], ["day", 14, 1, 1, 0.5]]);
     const recent = o.recentSignals as { id: number }[];
     assert.equal(recent.length, 2);
   } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
@@ -91,13 +92,13 @@ test("web: overview reads the database — editing a stored outcome changes the 
   const { dir, db, ids } = setupTwoPools();
   const { server, base } = await startServer(db);
   try {
-    const before = (await (await fetch(`${base}/api/overview`)).json()) as { survival: { deadEnd: number; inconclusive: number } };
-    assert.equal(before.survival.deadEnd, 2);
+    type Cell = { windowPeriods: number; deadEnd: number; inconclusive: number };
+    const before = (await (await fetch(`${base}/api/overview`)).json()) as { survivalByTimeframeWindow: Cell[] };
+    assert.deepEqual(before.survivalByTimeframeWindow.map((c) => c.deadEnd), [1, 1]);
     // Change stored data directly; the API must reflect the stored rows, proving it reads (not recomputes).
     db.prepare("UPDATE outcomes SET outcome_label = 'INCONCLUSIVE' WHERE signal_id = ?").run(ids.DEAD);
-    const after = (await (await fetch(`${base}/api/overview`)).json()) as { survival: { deadEnd: number; inconclusive: number } };
-    assert.equal(after.survival.deadEnd, 0);
-    assert.equal(after.survival.inconclusive, 2);
+    const after = (await (await fetch(`${base}/api/overview`)).json()) as { survivalByTimeframeWindow: Cell[] };
+    assert.deepEqual(after.survivalByTimeframeWindow.map((c) => [c.deadEnd, c.inconclusive]), [[0, 1], [0, 1]]);
   } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

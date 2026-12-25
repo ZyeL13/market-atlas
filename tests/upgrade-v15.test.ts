@@ -93,8 +93,8 @@ test("v1.5 stats: null liquidity, off-grid, null pools, same-rules lift", () => 
   // M-1: latest non-null liquidity decides; no $undefined.
   const after = Array.from({ length: 7 }, (_, i) => ({ ...candle(1, 31 + i, 2000), id: i }));
   const snaps = [
-    { id: 1, pool_id: 1, timestamp: T0 + 31 * DAY, liquidity_usd: 10, volume_24h: null, price_usd: null, source: "t", ingested_at: "2100-01-01T00:00:00Z" },
-    { id: 2, pool_id: 1, timestamp: T0 + 32 * DAY, liquidity_usd: null, volume_24h: null, price_usd: null, source: "t", ingested_at: "2100-01-01T00:00:00Z" },
+    { id: 1, pool_id: 1, timestamp: T0 + 31 * DAY, liquidity_usd: 10, volume_24h: null, price_usd: null, source: "t", ingested_at: new Date((T0 + 32 * DAY) * 1000).toISOString() },
+    { id: 2, pool_id: 1, timestamp: T0 + 32 * DAY, liquidity_usd: null, volume_24h: null, price_usd: null, source: "t", ingested_at: new Date((T0 + 32 * DAY) * 1000).toISOString() },
   ];
   const ev = evaluateOutcome(T0 + 30 * DAY, 5000, after, snaps, 7, DEFAULT_CONFIG, "day", { baselineVolumeUsd: 1000 });
   assert.equal(ev.label, "DEAD_END");

@@ -210,7 +210,7 @@ test("v1.6.1 revision recency: older ingested_at never overwrites newer within a
 test("v1.6.1 excavation coverage: revising an existing candle stales coverage (fingerprint, not count-only)", () => {
   const { dir, db } = tempDb();
   try {
-    assert.equal(SCHEMA_VERSION, 6);
+    assert.equal(SCHEMA_VERSION, 7); // v1.9.0 schema v7
     const pool = upsertPool(db, { network: "solana", pool_address: "POOL" });
     insertCandles(db, Array.from({ length: 60 }, (_, d) => candle(pool.id, d, 1200)));
     const now = T0 + 60 * DAY;

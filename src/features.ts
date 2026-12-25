@@ -84,11 +84,17 @@ export function completenessRatio(candles: CandleRow[], upToIndex: number, lookb
   return Math.min(1, periods.size / expected);
 }
 
+/** Clock-skew allowance for snapshot ingested_at stamps (seconds, mirrors
+ * engine.INGESTED_AT_FUTURE_SKEW_SECONDS). A stamp further in the future
+ * than this is not evidence of observation (A-11). */
+export const SNAPSHOT_INGESTED_AT_FUTURE_SKEW_SECONDS = 300;
+
 export function computeFeatures(
   candlesIn: CandleRow[],
   snapshots: SnapshotRow[],
   baselinePeriods: number,
   periodSeconds = 86400,
+  nowTs?: number,
 ): DayFeatures[] {
   // Canonical candle set: aligned, sane, one row per distinct period
   // (last revision wins). Off-grid/duplicate/corrupt rows can never inflate
@@ -104,8 +110,21 @@ export function computeFeatures(
   const out: DayFeatures[] = [];
   // Only snapshots that actually OBSERVE liquidity count; a null-liquidity
   // snapshot is not an observation and must not mask an earlier real one.
+  // A-11: a snapshot whose ingested_at is in the future (beyond clock skew
+  // vs the REAL clock) is not an observation either — a 2100 stamp cannot
+  // retroactively create/move a VLR exclusion. A caller-supplied future
+  // nowTs does NOT legitimize it: the horizon is clamped to the real
+  // clock. An unparseable stamp is likewise not evidence of observation.
+  // (Backfilled history ingested after the candle but before now still
+  // counts, as before: only future provenance is rejected.)
+  const realNow = Math.floor(Date.now() / 1000);
+  const ingestHorizon = Math.min(nowTs ?? realNow, realNow) + SNAPSHOT_INGESTED_AT_FUTURE_SKEW_SECONDS;
   const snaps = snapshots
     .filter((s) => s.liquidity_usd !== null && Number.isFinite(s.liquidity_usd) && s.liquidity_usd > 0)
+    .filter((s) => {
+      const ing = Date.parse(s.ingested_at) / 1000;
+      return Number.isFinite(ing) && ing <= ingestHorizon;
+    })
     .sort((a, b) => a.timestamp - b.timestamp);
   const snapAt = (ts: number): SnapshotRow | undefined => {
     let lo = 0, hi = snaps.length - 1, ans: SnapshotRow | undefined;

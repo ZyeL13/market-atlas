@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0 — 2026-12-25 (v1.8.0 re-audit REJECT fix; engine 1.7.0, eval 2.0.0, schema v7)
+
+Re-audit of v1.8.0 (`44542e5`, REJECT, 2 HIGH) fixed by mechanism. Validator residuals remain operator-accepted and untouched.
+
+- **H-1 matched-vs-ordinary demoted**: non-headline sensitivity everywhere, NOT selection-adjusted; quantified autocorrelation warning (AR(0.7) null +11.7/+12.5pp CIs exclude 0, common-shock +6.8/+8.6pp, headline ~zero all nulls); live matched numbers labelled uninterpretable; balance claim withdrawn unless max |SMD| post <= 0.1 (live NOT achieved). Standard pooled-SD SMD (NEW-2), caliper SDs over eligible rows only (NEW-3), candidate-cap binding disclosed, optimal-within-retained-graph wording (A-6).
+- **H-2 prospective enrollment registry** (migration 007, schema v7): membership fixed by registry row before 7d outcome elapses, hashing frozen rule+all params+baseline/event inputs; pool first-seen and input provenance <= event+1d; backfill/discovery-after-outcome recorded excluded; later revision/deletion flags input-hash mismatch and excludes from counts; cross-arm separation >=14d (P-4); all membership/label params frozen+hashed, config cannot redefine (P-2); counts only below bar, no per-side rates in JSON or text (P-3); survivorship caveat on standalone readout. Enrollment on scan/ingest/excavate/evaluate/prospective write paths; honesty/status/web read registry only.
+- **Mediums**: global single-regime shock defeats both CIs (caveat everywhere, time-CI required for sufficiency, A-7); future/backfilled snapshot provenance ignored in features and outcome liquidity (A-11); true multiplicity count incl. strata+prospective, group/sensitivity/holdout rates gated by min-n (A-13); web overview survival per timeframe+window, never pooled, config-derived survival text (B-2).
+- **Lows**: demo SIGPIPE fixed, `npm run demo` exit 0 verified; `atlas --version`/`-v`; docs push-state corrected (v1.8.0 pushed `44542e5`); LLM payload ack never truncated; honesty live timing measured 27s.
+- **Live (2026-12-25 ~12:40 WIB)**: backup `data/backups/market-atlas-20261225T053641Z.db` integrity ok; schema v7 migrated; registry enrolled=0/excluded=0 INSUFFICIENT (no genuinely prospective episode yet); headline daily 7d -3.8pp / 14d +3.1pp (CIs include 0), hourly 24h -10.5pp (both exclude 0) / 72h -7.2pp; matched-vs-ordinary demoted/uninterpretable.
+- **Tests: 178/178 pass, 0 skipped** (169 + 4 v1.9 + 5 v1.9-low). Local only, **not pushed**.
+
 ## 1.8.0 — 2026-12-24 (statistical-validity round + prospective candidate; engine 1.7.0, eval 2.0.0, schema v6)
 
 Re-audit of v1.7.1 (`b4d68f2`, REJECT) fixed by mechanism, siblings self-audited. Validator residuals A-3/A-5/A-6/A-8/A-9 remain operator-accepted and untouched (statistical findings sharing those numbers were fixed). No low finding left accepted-without-fix this round.

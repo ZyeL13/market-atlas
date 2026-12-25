@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { rulerForEvaluationVersion, timeframeParams, type AtlasConfig } from "./config.js";
 import {
   dbStats, dbStatsByTimeframe, excavationCandleFingerprint, finalObservedCandleRows,
-  parseEvidence, type CandleRow, type SignalRow, type SnapshotRow,
+  parseEvidence, type CandleRow, type SignalRow, type SnapshotRow, type ProspectiveEnrollmentRow,
 } from "./db.js";
 import {
   detectSignals, evaluateOutcome, isFinalObserved, patternStats, SPIKE_DETECTOR_NOTE,
@@ -26,10 +27,13 @@ import { windowLabel, type Timeframe } from "./timeframe.js";
  *   vs ordinary candles (stationary-null oracle: +22.4pp raw lift under
  *   pure noise). The HEADLINE comparator is therefore price-moved
  *   spikes everywhere; ordinary lift is demoted, labelled non-headline
- *   with the quantified mechanical-bias warning, and the matched-vs-
- *   ordinary lift (matched on baseline volume / acceleration /
- *   pre-trend / volatility / liquidity / age / time) is the
- *   selection-adjusted ordinary comparison.
+ *   with the quantified mechanical-bias warning. Matched-vs-ordinary
+ *   is ALSO non-headline sensitivity only (v1.9.0, v1.8 re-audit H-1):
+ *   accel support is disjoint by definition (signal >=3x, ordinary
+ *   <3x), so matching cannot remove persistence-driven post volume —
+ *   under AR(0.7) log-volume nulls it manufactures +11.7/+12.5pp with
+ *   CIs excluding 0. It is NOT selection-adjusted and live matched
+ *   numbers are uninterpretable as lift evidence.
  * - H-3: matched controls are an optimal (min-cost max-cardinality)
  *   bipartite match on the ruler-driving covariates with exact
  *   liquidity/age strata (unknown matches only unknown), calipers,
@@ -54,7 +58,7 @@ export const SELECTION_BIAS_NOTE =
   "Selection bias: pools enter this database from GeckoTerminal trending/new lists, so every survival rate here is CONDITIONAL survival among pools that were visible enough to be discovered — pools that died before ever trending are never observed. Do not read these rates as survival among all Solana pools.";
 
 export const MECHANICAL_BIAS_NOTE =
-  "NON-HEADLINE (mechanical bias): the pre-event-baseline ruler mechanically favours spike-selected groups vs ordinary candles — selecting event/baseline >= 3 selects depressed baselines, so post volume only has to exceed a selected-low baseline. Stationary-null oracle (iid lognormal volumes, no post effect, 7d): raw signal-vs-ordinary lift +22.4pp under pure noise, while signal vs price-moved spikes was ~zero. Ordinary lift is therefore never the headline; use lift vs price-moved spikes (headline) or the covariate-matched vs-ordinary lift (selection-adjusted) instead.";
+  "NON-HEADLINE (mechanical bias): the pre-event-baseline ruler mechanically favours spike-selected groups vs ordinary candles — selecting event/baseline >= 3 selects depressed baselines, so post volume only has to exceed a selected-low baseline. Stationary-null oracle (iid lognormal volumes, no post effect, 7d): raw signal-vs-ordinary lift +22.4pp under pure noise, while signal vs price-moved spikes was ~zero. Matched-vs-ordinary is likewise NON-HEADLINE sensitivity, NOT selection-adjusted: accel support is disjoint by definition (signal >=3x, ordinary <3x), and under autocorrelated AR(0.7) log-volume nulls (the realistic case) matched-vs-ordinary manufactures +11.7pp (7d) / +12.5pp (14d) with CIs excluding 0, and +6.8/+8.6pp under a common AR shock, while headline vs price-moved stays ~zero in every null variant. Live matched-vs-ordinary numbers are therefore uninterpretable as lift evidence; only lift vs price-moved spikes is headlineable.";
 
 export { SPIKE_DETECTOR_NOTE };
 
@@ -148,8 +152,9 @@ export const HOLDOUT_FROZEN_AT = "2026-12-24";
  * count — nothing already observed can enter. Same validation bar as
  * every lift (>= 30 conclusive episodes/side, >= 10 pools/side,
  * pool-cluster CI); never headlined before the bar is met. The
- * definition (thresholds included) is frozen in code, not read from
- * mutable config, so a config change cannot quietly redefine it.
+ * definition (ALL membership/label parameters) is frozen in code, not
+ * read from mutable config, and hashed into every enrollment row
+ * (rule_hash + params_json), so a config change cannot redefine it.
  */
 export const PROSPECTIVE_CANDIDATE = {
   frozenAt: "2026-12-24",
@@ -160,8 +165,16 @@ export const PROSPECTIVE_CANDIDATE = {
   minCompleteness: 0.8,
   windowsPeriods: [7, 14],
   primaryWindowPeriods: 14,
+  vlrMultiplier: 3,
+  survivalMinVolumeUsd: 500,
+  survivalMinLiquidityUsd: 1000,
+  evaluationVersion: "atlas-eval/2.0.0",
+  snapshotMaxAgeSeconds: 7 * 86400,
+  episodeSeparationSeconds: 14 * 86400,
+  provenanceEpsilonSeconds: 86400,
+  enrollmentDeadlineSeconds: 7 * 86400,
   definition:
-    "Daily spike (volume acceleration >= 3x nearest-14-valid-prior-candle baseline, completeness >= 0.8, VLR not FAIL) with close above baseline mean close, vs plain daily spikes (same gates, close at/below baseline mean close). Only episodes detected on/after 2026-12-25 UTC. Non-overlapping episodes, separation >= evaluation window. Bar: >=30 conclusive episodes/side and >=10 pools/side with pool-cluster CI; INSUFFICIENT (no numeric lift, never headline) until then.",
+    "Daily spike (volume acceleration >= 3x nearest-14-valid-prior-candle baseline, completeness >= 0.8, VLR not FAIL) with close above baseline mean close, vs plain daily spikes (same gates, close at/below baseline mean close). Only episodes detected on/after 2026-12-25 UTC. Non-overlapping episodes across BOTH arms, separation >= 14d (primary window). Membership fixed by enrollment registry row created before the 7d outcome elapses, with pool first-seen and baseline/event inputs provenanced <= event+1d; backfill/discovery-after-outcome excluded, input-hash mismatch flagged/excluded. Bar: >=30 conclusive episodes/side and >=10 pools/side with pool-cluster CI; INSUFFICIENT (no numeric lift, never headline) until then.",
 } as const;
 
 export interface GroupWindowStats {
@@ -218,6 +231,11 @@ export interface MatchedLiftStats extends LiftStats {
   maxAbsSmdPre: number | null;
   maxAbsSmdPost: number | null;
   separationStrata: { samePoolBefore: number; samePoolAfter: number; otherPool: number };
+  candidateCap: number;
+  capBinding: boolean;
+  truncatedSignals: number;
+  balanceAchieved: boolean;
+  interpretation: string;
 }
 
 export interface StratumStats {
@@ -290,6 +308,10 @@ export interface ProspectiveStats {
   frozenAt: string;
   startTs: number;
   definition: string;
+  ruleHash: string;
+  params: Record<string, unknown>;
+  registry: { enrolled: number; excluded: number; flaggedInputMismatch: number; registryPresent: boolean };
+  survivorshipCaveat: string;
   windows: ProspectiveWindowStats[];
 }
 
@@ -568,7 +590,7 @@ export function computeLiftStats(
     ? clusterBootstrap(sig, ctl, (r) => Math.floor(r.timestamp / blockSeconds), BOOTSTRAP_SEED + 1, BOOTSTRAP_REPS)
     : { ci: null, degenerate: false, validReps: 0 };
   const degenerateCi = poolBoot.degenerate || timeBoot.degenerate;
-  const sufficient = countsOk && !degenerateCi && poolBoot.ci !== null;
+  const sufficient = countsOk && !degenerateCi && poolBoot.ci !== null && timeBoot.ci !== null;
   const rs = rateOf(sig);
   const rc = rateOf(ctl);
   const excludes = (ci: { lower: number; upper: number } | null): boolean =>
@@ -585,7 +607,7 @@ export function computeLiftStats(
     sufficient, degenerateCi,
     headline: opts.headline,
     verdict: sufficient
-      ? "sufficient"
+      ? "sufficient (global single-regime shock can still defeat both pool and time-block CIs — both-exclude is not conclusive proof under one-regime data)"
       : degenerateCi
         ? `DEGENERATE CI (conclusive episodes signal=${sig.length}, control=${ctl.length}, pools signal=${signalPools}, control=${controlPools}; bootstrap lifts are constant — no exact interval is claimed) — do not headline this lift`
         : `INSUFFICIENT SAMPLE (conclusive episodes signal=${sig.length}, control=${ctl.length}, pools signal=${signalPools}, control=${controlPools}; need >=${MIN_CONCLUSIVE_EPISODES}/${MIN_CONCLUSIVE_EPISODES} episodes and >=${MIN_CLUSTER_POOLS}/${MIN_CLUSTER_POOLS} pools per side) — lift not printed, do not headline`,
@@ -637,7 +659,10 @@ function balanceTable(
       obs.map(cov.value).filter((v): v is number => v !== null && Number.isFinite(v));
     const sPre = vals(signalPre), cPre = vals(controlPre);
     const sPost = vals(signalPost), cPost = vals(controlPost);
-    const pooledSd = meanSd([...sPre, ...cPre]).sd;
+    // Standard pooled within-group SD (NEW-2): combined-sample SD caps
+    // |SMD| near 2 and understates large imbalance.
+    const varOf = (xs: number[]): number => xs.length ? meanSd(xs).sd ** 2 : 0;
+    const pooledSd = Math.sqrt((varOf(sPre) + varOf(cPre)) / 2) || 1;
     const smd = (a: number[], b: number[]): number | null =>
       a.length && b.length ? (meanSd(a).mean - meanSd(b).mean) / pooledSd : null;
     return {
@@ -662,6 +687,9 @@ export interface MatchResult {
   commonSupport: { signalConsidered: number; withCandidate: number; discardedNoCandidate: number };
   balance: BalanceRow[];
   separationStrata: { samePoolBefore: number; samePoolAfter: number; otherPool: number };
+  candidateCap: number;
+  capBinding: boolean;
+  truncatedSignals: number;
 }
 
 /** Per-signal candidate cap before optimal assignment (nearest by
@@ -672,7 +700,9 @@ export const MATCH_CANDIDATE_CAP = 50;
 export const MATCH_MAX_TIME_DIFF_SECONDS = 30 * 86400;
 
 /**
- * Optimal matched controls: min-cost max-cardinality bipartite matching
+ * Optimal matched controls (optimal WITHIN the retained candidate graph;
+ * per-signal candidate cap disclosed via capBinding/truncatedSignals,
+ * audit A-6 residual): min-cost max-cardinality bipartite matching
  * (successive shortest augmenting paths, deterministic tie-breaks), so
  * a feasible pair is never discarded because an earlier signal grabbed
  * its only control (A-6). Eligibility:
@@ -695,15 +725,34 @@ export function matchControlsOptimal(
 ): MatchResult {
   const signals = [...signalObs].sort((a, b) => a.timestamp - b.timestamp || a.poolId - b.poolId);
   const controls = [...controlObs].sort((a, b) => a.timestamp - b.timestamp || a.poolId - b.poolId);
+  const minSamePoolSeparation = opts.baselineSeconds + opts.windowSeconds;
+  // Caliper/distance SDs over ELIGIBLE rows only (NEW-3): a control that
+  // can never match (wrong band, >30d from every signal, same-pool
+  // separation) must not widen the caliper and create a pair.
+  const eligibleControl = new Set<number>();
+  const eligibleSignal = new Set<number>();
+  signals.forEach((sg, si) => {
+    controls.forEach((c, ci) => {
+      if (sg.liquidityBand !== c.liquidityBand || sg.poolAgeBand !== c.poolAgeBand) return;
+      const dt = Math.abs(c.timestamp - sg.timestamp);
+      if (dt > MATCH_MAX_TIME_DIFF_SECONDS) return;
+      if (c.poolId === sg.poolId && dt <= minSamePoolSeparation) return;
+      eligibleControl.add(ci); eligibleSignal.add(si);
+    });
+  });
+  const eligibleRows = [
+    ...signals.filter((_, i) => eligibleSignal.has(i)),
+    ...controls.filter((_, i) => eligibleControl.has(i)),
+  ];
   const sds = MATCH_COVARIATES.map((cov) => {
-    const vals = [...signals, ...controls].map(cov.value)
+    const vals = eligibleRows.map(cov.value)
       .filter((v): v is number => v !== null && Number.isFinite(v));
     return meanSd(vals).sd;
   });
-  const minSamePoolSeparation = opts.baselineSeconds + opts.windowSeconds;
   // Candidate edges per signal.
   const edges: { control: number; cost: number }[][] = signals.map(() => []);
   const withCandidate = new Array<boolean>(signals.length).fill(false);
+  let truncatedSignals = 0;
   // Controls sorted by time: binary-search the +-30d window per signal.
   const ctlTimes = controls.map((c) => c.timestamp);
   const lowerBound = (x: number): number => {
@@ -740,8 +789,9 @@ export function matchControlsOptimal(
       if (ok) cand.push({ control: ci, cost: Math.round(dist * 1000) });
     }
     cand.sort((a, b) => a.cost - b.cost || a.control - b.control);
+    if (cand.length > MATCH_CANDIDATE_CAP) truncatedSignals++;
     edges[si] = cand.slice(0, MATCH_CANDIDATE_CAP);
-    withCandidate[si] = cand.length > 0;
+    withCandidate[si] = edges[si].length > 0;
   });
   // Min-cost max-flow: source -> signals -> controls -> sink.
   const S = signals.length, C = controls.length;
@@ -814,12 +864,15 @@ export function matchControlsOptimal(
     },
     balance: balanceTable(signals, controls, pairs.map((p) => p.signal), pairs.map((p) => p.control)),
     separationStrata,
+    candidateCap: MATCH_CANDIDATE_CAP,
+    capBinding: truncatedSignals > 0,
+    truncatedSignals,
   };
 }
 
 function matchedLiftStats(
   result: MatchResult, signalEpisodes: number, w: number,
-  opts: { headline: boolean; timeframe: Timeframe; windowSeconds: number },
+  opts: { headline: boolean; timeframe: Timeframe; windowSeconds: number; comparator?: string },
 ): MatchedLiftStats {
   const lift = computeLiftStats(
     result.pairs.map((p) => p.signal), result.pairs.map((p) => p.control), w, opts,
@@ -840,6 +893,13 @@ function matchedLiftStats(
     maxAbsSmdPre: maxAbs("smdPre"),
     maxAbsSmdPost: maxAbs("smdPost"),
     separationStrata: result.separationStrata,
+    candidateCap: result.candidateCap,
+    capBinding: result.capBinding,
+    truncatedSignals: result.truncatedSignals,
+    balanceAchieved: (maxAbs("smdPost") ?? Infinity) <= 0.1,
+    interpretation: opts.comparator === "ordinary"
+      ? "NON-HEADLINE sensitivity only — NOT selection-adjusted: accel support is disjoint (signal >=3x, ordinary <3x); under AR(0.7) autocorrelated-volume nulls matched-vs-ordinary manufactures +11.7/+12.5pp with CIs excluding 0. Live matched-vs-ordinary numbers are uninterpretable as lift evidence."
+      : "Non-headline sensitivity (optimal within retained candidate graph; balance reported, achieved only if max |SMD| post <= 0.1).",
   };
 }
 
@@ -848,7 +908,7 @@ function matchedLiftStats(
 /* ------------------------------------------------------------------ */
 
 interface PoolData {
-  poolId: number; address: string; poolCreatedAt: string | null;
+  poolId: number; address: string; poolCreatedAt: string | null; firstSeenAt: string;
   candles: CandleRow[]; snaps: SnapshotRow[];
   detectedAt: Set<number>;
   storedSignalAt: Set<number>;
@@ -863,10 +923,10 @@ function loadPools(
 ): PoolData[] {
   const params = timeframeParams(config, timeframe);
   const poolRows = db.prepare(
-    `SELECT p.id, p.pool_address, p.pool_created_at FROM pools p
+    `SELECT p.id, p.pool_address, p.pool_created_at, p.first_seen_at FROM pools p
      WHERE EXISTS (SELECT 1 FROM candles c WHERE c.pool_id = p.id AND c.timeframe = ?)
      ORDER BY p.id`,
-  ).all(timeframe) as unknown as { id: number; pool_address: string; pool_created_at: string | null }[];
+  ).all(timeframe) as unknown as { id: number; pool_address: string; pool_created_at: string | null; first_seen_at: string }[];
   return poolRows.map((p) => {
     const all = db.prepare("SELECT * FROM candles WHERE pool_id = ? AND timeframe = ? ORDER BY timestamp ASC")
       .all(p.id, timeframe) as unknown as CandleRow[];
@@ -876,7 +936,7 @@ function loadPools(
     const detectedAt = new Set(detectSignals(p.pool_address, candles, snaps, config, timeframe, nowTs).map((d) => d.detectedAt));
     const storedSignalAt = new Set(storedSignals.filter((s) => s.pool_id === p.id).map((s) => s.detected_at));
     const features = computeFeatures(candles, snaps, params.baselinePeriods, params.periodSeconds);
-    return { poolId: p.id, address: p.pool_address, poolCreatedAt: p.pool_created_at, candles, snaps, detectedAt, storedSignalAt, features };
+    return { poolId: p.id, address: p.pool_address, poolCreatedAt: p.pool_created_at, firstSeenAt: p.first_seen_at, candles, snaps, detectedAt, storedSignalAt, features };
   });
 }
 
@@ -957,18 +1017,6 @@ function buildObservations(
           labels,
         };
       };
-      // Prospective leg (daily, frozen definition, post-freeze only):
-      // independent of stored-signal status and of the price cap.
-      if (timeframe === PROSPECTIVE_CANDIDATE.timeframe
-        && f.timestamp >= PROSPECTIVE_CANDIDATE.startTs
-        && f.baselineCount >= PROSPECTIVE_CANDIDATE.baselinePeriods
-        && f.completeness >= PROSPECTIVE_CANDIDATE.minCompleteness
-        && f.volumeAccel >= PROSPECTIVE_CANDIDATE.volumeAccelMultiplier
-        && vlrState !== "FAIL"
-        && f.baselineMeanClose !== null && f.baselineMeanClose !== undefined) {
-        const obs = makeObs(f.close > f.baselineMeanClose ? "prospectiveCandidate" : "prospectivePlainSpike");
-        (obs.group === "prospectiveCandidate" ? prospectiveCandidate : prospectivePlainSpike).push(obs);
-      }
       let group: ControlGroup;
       if (pool.detectedAt.has(f.timestamp) && pool.storedSignalAt.has(f.timestamp)) {
         group = "signal";
@@ -999,42 +1047,285 @@ function groupWindowStats(sampled: Observation[], observationCount: number, w: n
   };
 }
 
-function prospectiveStatsFrom(built: BuiltObservations, config: AtlasConfig): ProspectiveStats {
-  const params = timeframeParams(config, "day");
-  const windows = PROSPECTIVE_CANDIDATE.windowsPeriods.map((w) => {
-    const separation = w * params.periodSeconds;
-    const cand = episodeOnsets(built.prospectiveCandidate, "day", separation);
-    const plain = episodeOnsets(built.prospectivePlainSpike, "day", separation);
-    const lift = computeLiftStats(cand, plain, w, {
-      headline: false, timeframe: "day", windowSeconds: separation,
+
+/* ------------------------------------------------------------------ */
+/* Prospective enrollment registry (v1.9.0, audit H-2/P-2/P-3/P-4)    */
+/* ------------------------------------------------------------------ */
+
+export const PROSPECTIVE_PARAMS = {
+  frozenAt: PROSPECTIVE_CANDIDATE.frozenAt,
+  startTs: PROSPECTIVE_CANDIDATE.startTs,
+  timeframe: "day",
+  baselinePeriods: PROSPECTIVE_CANDIDATE.baselinePeriods,
+  volumeAccelMultiplier: PROSPECTIVE_CANDIDATE.volumeAccelMultiplier,
+  minCompleteness: PROSPECTIVE_CANDIDATE.minCompleteness,
+  vlrMultiplier: PROSPECTIVE_CANDIDATE.vlrMultiplier,
+  survivalMinVolumeUsd: PROSPECTIVE_CANDIDATE.survivalMinVolumeUsd,
+  survivalMinLiquidityUsd: PROSPECTIVE_CANDIDATE.survivalMinLiquidityUsd,
+  evaluationVersion: PROSPECTIVE_CANDIDATE.evaluationVersion,
+  snapshotMaxAgeSeconds: PROSPECTIVE_CANDIDATE.snapshotMaxAgeSeconds,
+  windowsPeriods: [...PROSPECTIVE_CANDIDATE.windowsPeriods],
+  primaryWindowPeriods: PROSPECTIVE_CANDIDATE.primaryWindowPeriods,
+  episodeSeparationSeconds: PROSPECTIVE_CANDIDATE.episodeSeparationSeconds,
+  provenanceEpsilonSeconds: PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds,
+  enrollmentDeadlineSeconds: PROSPECTIVE_CANDIDATE.enrollmentDeadlineSeconds,
+  minConclusiveEpisodes: MIN_CONCLUSIVE_EPISODES,
+  minClusterPools: MIN_CLUSTER_POOLS,
+} as const;
+
+export const PROSPECTIVE_RULE_HASH = createHash("sha256")
+  .update(JSON.stringify(PROSPECTIVE_PARAMS)).digest("hex");
+
+export const PROSPECTIVE_SURVIVORSHIP_CAVEAT =
+  "Survivorship: only pools already discovered (first-seen <= event+1d) can enroll; pools dead before discovery never enter either arm, and backfilled/discovery-after-outcome episodes are excluded — rates are conditional on prior discovery, never population survival.";
+
+function frozenProspectiveConfig(config: AtlasConfig): AtlasConfig {
+  return {
+    ...config,
+    minCompleteness: PROSPECTIVE_CANDIDATE.minCompleteness,
+    vlrMultiplier: PROSPECTIVE_CANDIDATE.vlrMultiplier,
+    volumeAccelMultiplier: PROSPECTIVE_CANDIDATE.volumeAccelMultiplier,
+    survivalMinVolumeUsd: PROSPECTIVE_CANDIDATE.survivalMinVolumeUsd,
+    survivalMinLiquidityUsd: PROSPECTIVE_CANDIDATE.survivalMinLiquidityUsd,
+    evaluationVersion: PROSPECTIVE_CANDIDATE.evaluationVersion,
+  };
+}
+
+interface ProspectiveEpisodeInput {
+  pool: PoolData;
+  eventTs: number;
+  arm: "candidate" | "plainSpike";
+  inputHash: string;
+  provenanceTs: number;
+  baselineVolumeUsd: number;
+  eventVolume: number;
+  eligible: boolean;
+  flagReason: string | null;
+}
+
+function prospectiveInputHash(pool: PoolData, eventTs: number): { hash: string; provenanceTs: number } | null {
+  const prior = pool.candles.filter((c) => c.timestamp < eventTs);
+  const baseline = prior.slice(-PROSPECTIVE_CANDIDATE.baselinePeriods);
+  const event = pool.candles.find((c) => c.timestamp === eventTs);
+  if (!event || baseline.length < PROSPECTIVE_CANDIDATE.baselinePeriods) return null;
+  const baselineStart = baseline[0].timestamp;
+  const snaps = pool.snaps.filter((x) =>
+    x.timestamp <= eventTs && x.timestamp >= baselineStart - PROSPECTIVE_CANDIDATE.snapshotMaxAgeSeconds);
+  const canonical = {
+    ruleHash: PROSPECTIVE_RULE_HASH,
+    poolAddress: pool.address,
+    eventTs,
+    candles: [...baseline, event].map((c) =>
+      [c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.ingested_at]),
+    snapshots: snaps.map((x) =>
+      [x.timestamp, x.liquidity_usd, x.volume_24h, x.price_usd, x.ingested_at]),
+  };
+  const stamps = [
+    Date.parse(pool.firstSeenAt) / 1000,
+    ...[...baseline, event].map((c) => Date.parse(c.ingested_at) / 1000),
+    ...snaps.map((x) => Date.parse(x.ingested_at) / 1000),
+  ];
+  return {
+    hash: createHash("sha256").update(JSON.stringify(canonical)).digest("hex"),
+    provenanceTs: Math.max(...stamps),
+  };
+}
+
+function prospectiveEpisodeInputs(pools: PoolData[], nowTs: number): ProspectiveEpisodeInput[] {
+  const out: ProspectiveEpisodeInput[] = [];
+  for (const pool of pools) {
+    const features = computeFeatures(
+      pool.candles, pool.snaps, PROSPECTIVE_CANDIDATE.baselinePeriods, 86400);
+    for (const f of features) {
+      if (f.timestamp < PROSPECTIVE_CANDIDATE.startTs) continue;
+      if (nowTs < f.timestamp + 86400) continue; // event candle not final yet
+      if (f.baselineCount < PROSPECTIVE_CANDIDATE.baselinePeriods) continue;
+      if (f.completeness < PROSPECTIVE_CANDIDATE.minCompleteness) continue;
+      if (f.volumeAccel === null || f.volumeAccel < PROSPECTIVE_CANDIDATE.volumeAccelMultiplier) continue;
+      if (f.volumeBaseline === null || f.baselineMeanClose === null || f.baselineMeanClose === undefined) continue;
+      if (vlrStateOf(f.vlrAccel, PROSPECTIVE_CANDIDATE.vlrMultiplier) === "FAIL") continue;
+      const hashed = prospectiveInputHash(pool, f.timestamp);
+      if (!hashed) continue;
+      const firstSeen = Date.parse(pool.firstSeenAt) / 1000;
+      let flagReason: string | null = null;
+      if (!Number.isFinite(firstSeen) || firstSeen > f.timestamp + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds) {
+        flagReason = "pool discovered after event+1d (backfill/discovery-after-event)";
+      } else if (!Number.isFinite(hashed.provenanceTs)
+        || hashed.provenanceTs > f.timestamp + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds) {
+        flagReason = "baseline/event inputs ingested after event+1d (backfilled history)";
+      } else if (nowTs > f.timestamp + PROSPECTIVE_CANDIDATE.enrollmentDeadlineSeconds) {
+        flagReason = "enrollment attempted after 7d outcome window elapsed";
+      }
+      out.push({
+        pool, eventTs: f.timestamp,
+        arm: f.close > f.baselineMeanClose ? "candidate" : "plainSpike",
+        inputHash: hashed.hash, provenanceTs: hashed.provenanceTs,
+        baselineVolumeUsd: f.volumeBaseline, eventVolume: f.volume,
+        eligible: flagReason === null, flagReason,
+      });
+    }
+  }
+  return out.sort((a, b) => a.eventTs - b.eventTs || a.pool.poolId - b.pool.poolId);
+}
+
+function prospectiveRegistryPresent(db: DatabaseSync): boolean {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='prospective_enrollments'")
+    .get() !== undefined;
+}
+
+/**
+ * Enroll genuinely prospective episodes. Called from write paths
+ * (scan/ingest/excavate/evaluate/prospective CLI) so membership is
+ * fixed before the 7d outcome elapses. Existing rows are immutable:
+ * later backfill/revision can never create, move, or remove an
+ * enrolled episode — readout flags input-hash mismatches instead.
+ */
+export function enrollProspectiveEpisodes(
+  db: DatabaseSync, config: AtlasConfig, nowTs: number,
+): { enrolled: number; excluded: number; alreadyRecorded: number } {
+  if (!prospectiveRegistryPresent(db)) return { enrolled: 0, excluded: 0, alreadyRecorded: 0 };
+  const pools = loadPools(db, config, "day", nowTs, []);
+  const inputs = prospectiveEpisodeInputs(pools, nowTs);
+  const existing = db.prepare(
+    "SELECT * FROM prospective_enrollments WHERE rule_hash = ? ORDER BY event_ts ASC",
+  ).all(PROSPECTIVE_RULE_HASH) as unknown as ProspectiveEnrollmentRow[];
+  const recorded = new Set(existing.map((r) => `${r.pool_id}:${r.event_ts}`));
+  const enrolledByPool = new Map<number, number[]>();
+  for (const r of existing) {
+    if (r.status !== "enrolled") continue;
+    const list = enrolledByPool.get(r.pool_id) ?? [];
+    list.push(r.event_ts);
+    enrolledByPool.set(r.pool_id, list);
+  }
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO prospective_enrollments
+     (pool_id, pool_address, event_ts, arm, rule_hash, params_json, input_hash,
+      provenance_ts, enrolled_at, status, flag_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  let enrolled = 0, excluded = 0, alreadyRecorded = 0;
+  for (const input of inputs) {
+    const key = `${input.pool.poolId}:${input.eventTs}`;
+    if (recorded.has(key)) { alreadyRecorded++; continue; }
+    let status: "enrolled" | "excluded" = input.eligible ? "enrolled" : "excluded";
+    let flagReason = input.flagReason;
+    if (status === "enrolled") {
+      const prior = enrolledByPool.get(input.pool.poolId) ?? [];
+      // Cross-arm non-overlap (P-4): one episode set per pool, both arms.
+      if (prior.some((ts) => Math.abs(ts - input.eventTs) < PROSPECTIVE_CANDIDATE.episodeSeparationSeconds)) {
+        status = "excluded";
+        flagReason = "within 14d separation of an enrolled episode (cross-arm non-overlap)";
+      }
+    }
+    const res = insert.run(
+      input.pool.poolId, input.pool.address, input.eventTs, input.arm,
+      PROSPECTIVE_RULE_HASH, JSON.stringify(PROSPECTIVE_PARAMS), input.inputHash,
+      Math.floor(input.provenanceTs), nowTs, status, flagReason,
+    ) as unknown as { changes: number };
+    if (res.changes > 0) {
+      recorded.add(key);
+      if (status === "enrolled") {
+        enrolled++;
+        const list = enrolledByPool.get(input.pool.poolId) ?? [];
+        list.push(input.eventTs);
+        enrolledByPool.set(input.pool.poolId, list);
+      } else excluded++;
+    }
+  }
+  return { enrolled, excluded, alreadyRecorded };
+}
+
+function prospectiveStatsFromRegistry(
+  db: DatabaseSync, config: AtlasConfig, nowTs: number,
+): ProspectiveStats {
+  const present = prospectiveRegistryPresent(db);
+  const rows = present
+    ? db.prepare("SELECT * FROM prospective_enrollments WHERE rule_hash = ? ORDER BY event_ts ASC, pool_id ASC")
+      .all(PROSPECTIVE_RULE_HASH) as unknown as ProspectiveEnrollmentRow[]
+    : [];
+  const pools = loadPools(db, config, "day", nowTs, []);
+  const poolById = new Map(pools.map((p) => [p.poolId, p]));
+  const frozen = frozenProspectiveConfig(config);
+  let flaggedInputMismatch = 0;
+  const counted: { row: ProspectiveEnrollmentRow; obs: Observation }[] = [];
+  for (const row of rows) {
+    if (row.status !== "enrolled") continue;
+    const pool = poolById.get(row.pool_id);
+    const hashed = pool ? prospectiveInputHash(pool, row.event_ts) : null;
+    if (!pool || !hashed || hashed.hash !== row.input_hash || row.pool_address !== pool.address) {
+      flaggedInputMismatch++;
+      continue;
+    }
+    const features = computeFeatures(pool.candles, pool.snaps, PROSPECTIVE_CANDIDATE.baselinePeriods, 86400);
+    const f = features.find((x) => x.timestamp === row.event_ts);
+    if (!f || f.volumeBaseline === null) { flaggedInputMismatch++; continue; }
+    const labels = new Map<number, OutcomeLabel>();
+    for (const w of PROSPECTIVE_CANDIDATE.windowsPeriods) {
+      const windowEnd = row.event_ts + w * 86400;
+      if (nowTs < windowEnd) continue;
+      labels.set(w, evaluateOutcome(row.event_ts, f.volume,
+        windowSlice(pool.candles, row.event_ts, windowEnd),
+        pool.snaps.filter((x) => x.timestamp > row.event_ts && x.timestamp <= windowEnd),
+        w, frozen, "day",
+        { baselineVolumeUsd: f.volumeBaseline, evaluationVersion: PROSPECTIVE_CANDIDATE.evaluationVersion, nowTs }).label);
+    }
+    counted.push({
+      row,
+      obs: {
+        group: row.arm === "candidate" ? "prospectiveCandidate" : "prospectivePlainSpike",
+        poolId: row.pool_id, timestamp: row.event_ts, vlrState: "UNAVAILABLE",
+        liquidityBand: "unknown", poolAgeBand: "unknown", liquidityUsd: null,
+        poolAgeDays: null, baselineVolumeUsd: f.volumeBaseline,
+        volumeAccel: f.volumeAccel, preTrend: null, pricePreTrendPct: null,
+        volatilityPct: f.volatilityPct, priceChangePct: f.priceChangePct,
+        close: f.close, baselineMeanClose: f.baselineMeanClose ?? null, labels,
+      },
     });
+  }
+  const windows = PROSPECTIVE_CANDIDATE.windowsPeriods.map((w) => {
+    const cand = counted.filter((c) => c.row.arm === "candidate").map((c) => c.obs);
+    const plain = counted.filter((c) => c.row.arm === "plainSpike").map((c) => c.obs);
+    const lift = computeLiftStats(cand, plain, w, {
+      headline: false, timeframe: "day", windowSeconds: w * 86400,
+    });
+    const gateRates = (g: GroupWindowStats): GroupWindowStats => lift.sufficient ? g : {
+      ...g,
+      episodes: { ...g.episodes, survivalRate: null, wilson95: null },
+    };
     return {
       windowPeriods: w,
-      candidate: groupWindowStats(cand, built.prospectiveCandidate.length, w),
-      plainSpike: groupWindowStats(plain, built.prospectivePlainSpike.length, w),
+      candidate: gateRates(groupWindowStats(cand, cand.length, w)),
+      plainSpike: gateRates(groupWindowStats(plain, plain.length, w)),
       lift,
       barMet: lift.sufficient,
       verdict: lift.sufficient
-        ? "BAR MET (prospective-registered; still not a headline until replicated)"
-        : `INSUFFICIENT — prospective candidate not headlined (conclusive candidate=${lift.conclusiveSignal}, plain spike=${lift.conclusiveControl}, pools candidate=${lift.signalPools}, plain=${lift.controlPools}; need >=${MIN_CONCLUSIVE_EPISODES}/${MIN_CONCLUSIVE_EPISODES} and >=${MIN_CLUSTER_POOLS}/${MIN_CLUSTER_POOLS})`,
+        ? "BAR MET (enrollment-registered before outcome elapsed; still not a headline until replicated)"
+        : `INSUFFICIENT — counts only, no rates/lift printed (conclusive candidate=${lift.conclusiveSignal}, plain spike=${lift.conclusiveControl}, pools candidate=${lift.signalPools}, plain=${lift.controlPools}; need >=${MIN_CONCLUSIVE_EPISODES}/${MIN_CONCLUSIVE_EPISODES} and >=${MIN_CLUSTER_POOLS}/${MIN_CLUSTER_POOLS})`,
     };
   });
   return {
     frozenAt: PROSPECTIVE_CANDIDATE.frozenAt,
     startTs: PROSPECTIVE_CANDIDATE.startTs,
     definition: PROSPECTIVE_CANDIDATE.definition,
+    ruleHash: PROSPECTIVE_RULE_HASH,
+    params: { ...PROSPECTIVE_PARAMS },
+    registry: {
+      enrolled: rows.filter((r) => r.status === "enrolled").length,
+      excluded: rows.filter((r) => r.status === "excluded").length,
+      flaggedInputMismatch,
+      registryPresent: present,
+    },
+    survivorshipCaveat: PROSPECTIVE_SURVIVORSHIP_CAVEAT,
     windows,
   };
 }
 
-/** Standalone prospective readout (CLI `atlas prospective`). */
+/** Standalone prospective readout (CLI `atlas prospective` enrolls first
+ * on its write path, then reads the registry; honesty/status read only). */
 export function prospectiveCandidateStats(
   db: DatabaseSync, config: AtlasConfig, nowTs: number,
 ): ProspectiveStats {
-  const signals = db.prepare("SELECT * FROM signals WHERE timeframe = 'day' ORDER BY detected_at ASC, id ASC")
-    .all() as unknown as SignalRow[];
-  const pools = loadPools(db, config, "day", nowTs, signals);
-  return prospectiveStatsFrom(buildObservations(pools, config, "day", nowTs), config);
+  return prospectiveStatsFromRegistry(db, config, nowTs);
 }
 
 export function timeframePopulationStats(
@@ -1116,8 +1407,8 @@ export function timeframePopulationStats(
     const matchOpts = { baselineSeconds: params.baselinePeriods * params.periodSeconds, windowSeconds };
     const matchedOrdinary = matchControlsOptimal(conclusiveObs(sampled.signal), conclusiveObs(sampled.ordinary), matchOpts);
     const matchedPriceMoved = matchControlsOptimal(conclusiveObs(sampled.signal), conclusiveObs(sampled.priceMovedSpike), matchOpts);
-    const matchedVsOrdinary = matchedLiftStats(matchedOrdinary, conclusiveObs(sampled.signal).length, w, { ...liftOpts, headline: false });
-    const matchedVsPriceMoved = matchedLiftStats(matchedPriceMoved, conclusiveObs(sampled.signal).length, w, { ...liftOpts, headline: false });
+    const matchedVsOrdinary = matchedLiftStats(matchedOrdinary, conclusiveObs(sampled.signal).length, w, { ...liftOpts, headline: false, comparator: "ordinary" });
+    const matchedVsPriceMoved = matchedLiftStats(matchedPriceMoved, conclusiveObs(sampled.signal).length, w, { ...liftOpts, headline: false, comparator: "priceMoved" });
     // H-1 sensitivity: alternative separation + phase shift.
     const ordinarySensitivity: OrdinarySensitivity[] = [
       { label: "separation=2x window", separationSeconds: 2 * windowSeconds, phaseOffsetSeconds: 0 },
@@ -1186,7 +1477,7 @@ export function timeframePopulationStats(
       liftVsOrdinary, liftVsPriceMoved,
       matchedVsOrdinary, matchedVsPriceMoved,
       ordinarySensitivity, walkForward, strata,
-      comparisonsComputed: 2 + 2 + ordinarySensitivity.length + walkForward.length * 2,
+      comparisonsComputed: 4 + ordinarySensitivity.length + walkForward.length * 2 + strata.length + (timeframe === "day" ? PROSPECTIVE_CANDIDATE.windowsPeriods.length : 0),
     };
   });
   const poolsWithCandles = (db.prepare("SELECT COUNT(DISTINCT pool_id) AS n FROM candles WHERE timeframe = ?").get(timeframe) as unknown as { n: number }).n;
@@ -1241,7 +1532,7 @@ export function timeframePopulationStats(
       bootstrapReps: BOOTSTRAP_REPS,
       bootstrapSeed: BOOTSTRAP_SEED,
     },
-    prospective: timeframe === "day" ? prospectiveStatsFrom(built, config) : null,
+    prospective: timeframe === "day" ? prospectiveStatsFromRegistry(db, config, nowTs) : null,
     spikeDetectorNote: SPIKE_DETECTOR_NOTE,
     mechanicalBiasNote: MECHANICAL_BIAS_NOTE,
   };
@@ -1278,14 +1569,25 @@ const liftCiStr = (l: LiftStats): string => {
 
 export function formatProspectiveStats(p: ProspectiveStats): string[] {
   const lines = [
-    `Prospective candidate (frozen ${p.frozenAt}, episodes on/after ${new Date(p.startTs * 1000).toISOString().slice(0, 10)} UTC only; never headline before the bar): ${p.definition}`,
+    `Prospective candidate (frozen ${p.frozenAt}, rule_hash=${p.ruleHash.slice(0, 12)}…, enrollment-registry membership only, episodes on/after ${new Date(p.startTs * 1000).toISOString().slice(0, 10)} UTC; never headline before the bar): ${p.definition}`,
+    `  registry: enrolled=${p.registry.enrolled}, excluded=${p.registry.excluded}, flagged input-hash mismatch=${p.registry.flaggedInputMismatch}${p.registry.registryPresent ? "" : " (registry table absent — pre-v7 DB opened read-only; enroll via a write command)"}`,
+    `  ${p.survivorshipCaveat}`,
   ];
   for (const w of p.windows) {
-    lines.push(
-      `  ${w.windowPeriods}d: candidate ${pct(w.candidate.episodes.survivalRate)} (conclusive n=${w.candidate.episodes.conclusive}, pools=${w.candidate.conclusivePools})`
-      + ` vs plain spike ${pct(w.plainSpike.episodes.survivalRate)} (conclusive n=${w.plainSpike.episodes.conclusive}, pools=${w.plainSpike.conclusivePools})`
-      + ` · lift ${w.barMet ? liftCiStr(w.lift) : "INSUFFICIENT — lift not printed"} · ${w.verdict}`,
-    );
+    if (!w.barMet) {
+      // Counts only below the bar (P-3): no per-side rates, no lift.
+      lines.push(
+        `  ${w.windowPeriods}d: candidate conclusive n=${w.candidate.episodes.conclusive} (episodes=${w.candidate.episodeCount}, pools=${w.candidate.conclusivePools})`
+        + ` vs plain spike conclusive n=${w.plainSpike.episodes.conclusive} (episodes=${w.plainSpike.episodeCount}, pools=${w.plainSpike.conclusivePools})`
+        + ` · INSUFFICIENT — counts only, rates/lift not printed · ${w.verdict}`,
+      );
+    } else {
+      lines.push(
+        `  ${w.windowPeriods}d: candidate ${pct(w.candidate.episodes.survivalRate)} (conclusive n=${w.candidate.episodes.conclusive}, pools=${w.candidate.conclusivePools})`
+        + ` vs plain spike ${pct(w.plainSpike.episodes.survivalRate)} (conclusive n=${w.plainSpike.episodes.conclusive}, pools=${w.plainSpike.conclusivePools})`
+        + ` · lift ${liftCiStr(w.lift)} · ${w.verdict}`,
+      );
+    }
   }
   return lines;
 }
@@ -1303,25 +1605,29 @@ export function formatPopulationStats(stats: TimeframePopulationStats): string[]
   ];
   for (const w of stats.windows) {
     const g = w.groups;
+    // Rates gated by min-n (A-13): below the bar, counts only.
+    const rate = (x: GroupWindowStats): string =>
+      x.episodes.conclusive >= MIN_CONCLUSIVE_EPISODES && x.conclusivePools >= MIN_CLUSTER_POOLS
+        ? pct(x.episodes.survivalRate) : "INSUFFICIENT (rate not printed)";
     lines.push(
-      `  ${windowLabel(stats.timeframe, w.windowPeriods)} episodes: signal ${pct(g.signal.episodes.survivalRate)} (n=${g.signal.episodes.conclusive}/${g.signal.episodeCount} eps, pools=${g.signal.conclusivePools})`
-      + ` · price-moved spike ${pct(g.priceMovedSpike.episodes.survivalRate)} (n=${g.priceMovedSpike.episodes.conclusive}/${g.priceMovedSpike.episodeCount} eps, pools=${g.priceMovedSpike.conclusivePools})`
-      + ` · ordinary ${pct(g.ordinary.episodes.survivalRate)} (n=${g.ordinary.episodes.conclusive}/${g.ordinary.episodeCount} sampled eps from ${g.ordinary.observationCount} eligible candles, pools=${g.ordinary.conclusivePools})`,
+      `  ${windowLabel(stats.timeframe, w.windowPeriods)} episodes: signal ${rate(g.signal)} (n=${g.signal.episodes.conclusive}/${g.signal.episodeCount} eps, pools=${g.signal.conclusivePools})`
+      + ` · price-moved spike ${rate(g.priceMovedSpike)} (n=${g.priceMovedSpike.episodes.conclusive}/${g.priceMovedSpike.episodeCount} eps, pools=${g.priceMovedSpike.conclusivePools})`
+      + ` · ordinary ${rate(g.ordinary)} (n=${g.ordinary.episodes.conclusive}/${g.ordinary.episodeCount} sampled eps from ${g.ordinary.observationCount} eligible candles, pools=${g.ordinary.conclusivePools})`,
     );
     lines.push(
       `    HEADLINE lift vs price-moved spikes${w.headline.primaryWindow ? " (primary window)" : ""}: ${liftCiStr(w.liftVsPriceMoved)}`,
     );
     lines.push(
       `    non-headline lift vs ordinary (mechanically biased upward, +22.4pp under stationary null — do not headline): ${liftCiStr(w.liftVsOrdinary)}`
-      + ` · sensitivity: ${w.ordinarySensitivity.map((s) => `${s.label}: ordinary ${pct(s.survivalRate)} (n=${s.conclusive}/${s.episodeCount} eps), lift ${s.liftVsOrdinary.sufficient ? liftStr(s.liftVsOrdinary.liftPp) : "INSUFFICIENT"}`).join(" · ")}`,
+      + ` · sensitivity: ${w.ordinarySensitivity.map((s) => `${s.label}: ordinary ${s.conclusive >= MIN_CONCLUSIVE_EPISODES ? pct(s.survivalRate) : "INSUFFICIENT (rate not printed)"} (n=${s.conclusive}/${s.episodeCount} eps), lift ${s.liftVsOrdinary.sufficient ? liftStr(s.liftVsOrdinary.liftPp) : "INSUFFICIENT"}`).join(" · ")}`,
     );
     const matchedLine = (label: string, m: MatchedLiftStats): string =>
-      `${label} ${liftCiStr(m)} (pairs=${m.matchedPairs}, unmatched=${m.unmatchedSignals}, match rate ${pct(m.matchRate)}, discard ${pct(m.discardRate)}, common support ${m.commonSupport.withCandidate}/${m.commonSupport.signalConsidered} signals had a candidate, max |SMD| pre=${m.maxAbsSmdPre?.toFixed(2) ?? "n/a"} post=${m.maxAbsSmdPost?.toFixed(2) ?? "n/a"}, separation same-pool before=${m.separationStrata.samePoolBefore} after=${m.separationStrata.samePoolAfter} other-pool=${m.separationStrata.otherPool})`;
+      `${label} ${liftCiStr(m)} (pairs=${m.matchedPairs}, unmatched=${m.unmatchedSignals}, match rate ${pct(m.matchRate)}, discard ${pct(m.discardRate)}, common support ${m.commonSupport.withCandidate}/${m.commonSupport.signalConsidered} signals had a retained candidate, max |SMD| pre=${m.maxAbsSmdPre?.toFixed(2) ?? "n/a"} post=${m.maxAbsSmdPost?.toFixed(2) ?? "n/a"} balance ${m.balanceAchieved ? "achieved" : "NOT achieved"}, candidate cap ${m.candidateCap}${m.capBinding ? ` BINDING (${m.truncatedSignals} signals truncated; optimal within retained graph only)` : " not binding"}, separation same-pool before=${m.separationStrata.samePoolBefore} after=${m.separationStrata.samePoolAfter} other-pool=${m.separationStrata.otherPool})`;
     lines.push(
-      `    matched (optimal, exact liquidity/age strata incl. unknown-only-unknown, calipers on baseline/accel/pre-trend; volatility balanced/reported, <=30d, same-pool separation > baseline+window): ${matchedLine("vs ordinary (selection-adjusted)", w.matchedVsOrdinary)} · ${matchedLine("vs price-moved", w.matchedVsPriceMoved)}`,
+      `    matched sensitivity (optimal within retained candidate graph, exact liquidity/age strata incl. unknown-only-unknown, calipers on baseline/accel/pre-trend; <=30d, same-pool separation > baseline+window): ${matchedLine("vs ordinary — NON-HEADLINE, NOT selection-adjusted (AR(0.7) null manufactures +11.7/+12.5pp; live number uninterpretable)", w.matchedVsOrdinary)} · ${matchedLine("vs price-moved (non-headline sensitivity)", w.matchedVsPriceMoved)}`,
     );
     const wf = w.walkForward.map((s) =>
-      `${s.split} signal ${pct(s.groups.signal.survivalRate)} (n=${s.groups.signal.conclusive}) lift vs price-moved ${s.liftVsPriceMoved.sufficient ? liftStr(s.liftVsPriceMovedPp) : "INSUFFICIENT"}, vs ordinary ${s.liftVsOrdinary.sufficient ? liftStr(s.liftVsOrdinaryPp) : "INSUFFICIENT"} (purged ${s.purgedEpisodes})`,
+      `${s.split} signal ${s.groups.signal.conclusive >= MIN_CONCLUSIVE_EPISODES ? pct(s.groups.signal.survivalRate) : "INSUFFICIENT (rate not printed)"} (n=${s.groups.signal.conclusive}) lift vs price-moved ${s.liftVsPriceMoved.sufficient ? liftStr(s.liftVsPriceMovedPp) : "INSUFFICIENT"}, vs ordinary ${s.liftVsOrdinary.sufficient ? liftStr(s.liftVsOrdinaryPp) : "INSUFFICIENT"} (purged ${s.purgedEpisodes})`,
     ).join(" · ");
     lines.push(
       `    temporal holdout (frozen cutoff ${new Date(stats.walkForwardCutoff * 1000).toISOString().slice(0, 10)}, frozen ${stats.holdoutFrozenAt}, purge train windows crossing cutoff, embargo one window, frozen rule — nothing trained): ${wf}`,
@@ -1406,11 +1712,12 @@ export function honestyReport(db: DatabaseSync, config: AtlasConfig, nowTs: numb
       SPIKE_DETECTOR_NOTE,
       MECHANICAL_BIAS_NOTE,
       "No historical liquidity: OHLCV backfill carries no reserve history, so VLR is null unless a fresh (<=7d) snapshot existed at/before the event — never estimated. Unknown liquidity/age is its own matching stratum, never claimed same-band; missingness shares are in the matched balance table (known counts per covariate).",
-      "Episodes are non-overlapping per pool (separation >= evaluation window) and lift CIs are pool-cluster bootstraps with a time-block sensitivity CI; cross-pool regime dependence can still widen true uncertainty beyond both — 'excludes 0' is conclusive only when both CIs exclude 0.",
+      "Episodes are non-overlapping per pool (separation >= evaluation window) and lift CIs are pool-cluster bootstraps with a time-block sensitivity CI; a global single-regime shock defeats BOTH CIs (0% coverage in oracle), so both-exclude-0 is not conclusive proof under one-regime live data.",
       "atlas-eval/2.0.0 ruler: post-event mean vs PRE-EVENT baseline. Legacy-ruler outcomes (<=1.4.0, % of event volume) are kept versioned and are not comparable to 2.0.0 rates. The ruler is a function of the stamped evaluation version everywhere.",
-      "Matched controls: optimal assignment within exact liquidity/age strata and covariate calipers; unmatched signals are discarded from matched lift and reported via match rate/discard/common support — matched lift describes the matched subset only, and balance (SMD pre/post) is reported per covariate.",
+      "Matched controls are NON-HEADLINE sensitivity only: matched-vs-ordinary is NOT selection-adjusted (accel support disjoint; AR(0.7) autocorrelated-volume null manufactures +11.7/+12.5pp, common-shock +6.8/+8.6pp) and live matched-vs-ordinary numbers are uninterpretable as lift evidence. Optimal assignment within retained candidate graph (cap disclosed when binding), exact strata, calipers over eligible rows only, standard pooled-SD SMD; balance achieved only if max |SMD| post <= 0.1, otherwise the balance claim is withdrawn.",
       `Minimum-sample policy: lifts with <${MIN_CONCLUSIVE_EPISODES} conclusive episodes per side or <${MIN_CLUSTER_POOLS} pools per side are INSUFFICIENT, the lift is not printed numerically, and strata below the same bar print no rate.`,
-      "Temporal holdout cutoff is frozen (2026-12-01, frozen 2026-12-24) with purge/embargo; part of its validation period was already observed at freeze time, so it is not pristine. The prospective candidate (frozen 2026-12-24, episodes on/after 2026-12-25 only) is the pristine leg and is never headlined before its bar.",
+      "Temporal holdout cutoff is frozen (2026-12-01, frozen 2026-12-24) with purge/embargo; part of its validation period was already observed at freeze time, so it is not pristine. The prospective candidate leg is enrollment-registry based (schema v7): membership fixed before the 7d outcome elapses with first-seen/input provenance <= event+1d, rule+params+inputs hashed, backfill excluded, hash mismatch flagged/excluded, counts only below its bar. " + PROSPECTIVE_SURVIVORSHIP_CAVEAT,
+      "Chain-density asymmetry: sparse spike groups chain-then-thin while ordinary controls grid-sample, so episode counts are not directly comparable densities; estimand is onset outcome per non-overlapping episode in both cases.",
       "Hourly history caps at ~1000 candles/pool from the API; young pools cannot be excavated hourly.",
       `Raw-response retention is capped (newest ${MAX_RAW_RESPONSES} rows / ${MAX_RAW_FILES} files); rebuild-from-raw reproduces a subset once pruning rotates.`,
       "Survival describes past activity under explicit rules. It is not a prediction and not a BUY/SELL signal.",

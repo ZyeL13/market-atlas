@@ -18,11 +18,11 @@ import { generateFieldReport, resolveLlmProvider } from "./llm.js";
 import { evaluatePendingOutcomesDetailed, isStoredOutcomeStale } from "./evaluate.js";
 import { isFinalPeriod } from "./timeframe.js";
 import { serveAtlas } from "./web.js";
-import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, prospectiveCandidateStats, formatProspectiveStats, SELECTION_BIAS_NOTE } from "./stats.js";
+import { populationStats, formatPopulationStats, honestyReport, formatHonestyReport, prospectiveCandidateStats, formatProspectiveStats, enrollProspectiveEpisodes, SELECTION_BIAS_NOTE } from "./stats.js";
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.8.0 (statistical-validity round: headline vs price-moved spikes, non-overlapping ordinary sampling, optimal matched controls with balance, time-block CI, frozen holdout, prospective candidate tracker; spike-detector acknowledgement; engine 1.7.0, eval 2.0.0, schema v6)";
+const VERSION = "market-atlas 1.9.0 (matched-vs-ordinary demoted non-headline sensitivity, prospective enrollment registry; headline vs price-moved spikes; spike-detector acknowledgement; engine 1.7.0, eval 2.0.0, schema v7)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; retrospective: boolean; }
 
@@ -168,15 +168,15 @@ async function main(): Promise<void> {
       `  serve [--port N] [--host H]  Start the read-only web dashboard (default http://127.0.0.1:3000)\n` +
       `  status [--timeframe day|hour]  Show ingestion and database health (per-timeframe breakdown + headline control-group survival)\n` +
       `  honesty                 One-screen honesty readout: headline lift vs price-moved spikes, matched controls + balance, holdout, prospective candidate, selection bias, limits\n` +
-      `  prospective             Prospective candidate tracker (frozen 2026-12-24; daily spike + close above baseline mean close vs plain spikes, post-2026-12-24 episodes only)\n` +
+      `  prospective             Prospective candidate registry (frozen 2026-12-24; enrolls genuinely prospective episodes, then counts-only readout below bar)\n` +
       `  backup [dest-dir]       Consistent SQLite backup (VACUUM INTO + integrity check; default <db-dir>/backups)\n` +
       `  repair [--timeframe day|hour]  Re-fetch OHLCV for pools with frozen partial candles, re-excavate + re-evaluate\n` +
       `  export <signal-id>      Export evidence as JSON or Markdown (--out to write a file)\n` +
-      `  version                 Print version\n` +
+      `  version [--version|-v]  Print version\n` +
       `\nLLM report: set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) to enable --llm. Without a key, --llm falls back to the deterministic report and says so.\n`);
     return;
   }
-  if (cmd === "version") { console.log(VERSION); return; }
+  if (cmd === "version" || cmd === "--version" || cmd === "-v") { console.log(VERSION); return; }
 
   const COMMANDS: Record<string, number> = {
     init: 0, scan: 0, ingest: 1, excavate: 1, compare: 1, evaluate: 0, replay: 1,
@@ -184,7 +184,7 @@ async function main(): Promise<void> {
   };
   if (!(cmd in COMMANDS)) fail(`unknown command: ${cmd} (run 'atlas help')`);
   if (positional.length > COMMANDS[cmd]) fail(`${cmd} takes at most ${COMMANDS[cmd]} argument(s), got: ${positional.join(" ")}`);
-  const READ_ONLY = new Set(["compare", "replay", "status", "honesty", "prospective", "serve", "export"]);
+  const READ_ONLY = new Set(["compare", "replay", "status", "honesty", "serve", "export"]); // prospective enrolls (write) then reads registry
   const db = openDb(config, { readOnly: READ_ONLY.has(cmd) });
   const client = new GeckoTerminalClient(config, db);
 
@@ -227,6 +227,7 @@ async function main(): Promise<void> {
           ingested.push({ address, candlesNew: r.candlesNew, candlesTotal: r.candlesTotal });
         } catch (e) { console.error(`scan: ingest failed for ${address}: ${(e as Error).message}`); }
       }
+      enrollProspectiveEpisodes(db, config, Math.floor(Date.now() / 1000));
       emit(flags, { timeframe: tf, discovered, skippedMalformed, filtered, candidates: candidates.length, ingested },
         `Scan complete (${tf}): ${discovered} pools discovered (${skippedMalformed} malformed skipped), ${filtered} filtered out (liquidity/age unverifiable or below minimum), ${candidates.length} candidates, ${ingested.length} ingested (limit ${limit}).\n` +
         ingested.map((i) => `  ${i.address}: +${i.candlesNew} new candles, ${i.candlesTotal} total`).join("\n"));
@@ -237,6 +238,7 @@ async function main(): Promise<void> {
       if (!address) fail("ingest requires a pool address");
       const tf = flags.timeframe ?? "day";
       const r = await ingestPool(db, config, client, address, tf);
+      enrollProspectiveEpisodes(db, config, Math.floor(Date.now() / 1000));
       emit(flags, { poolAddress: address, timeframe: tf, ...r },
         `Ingested ${address}: +${r.candlesNew} new ${tf === "day" ? "daily" : "hourly"} candles (${r.candlesTotal} total), current liquidity $${r.liquidityUsd ?? "n/a"}.`);
       break;
@@ -255,6 +257,7 @@ async function main(): Promise<void> {
           if (r.insufficient) insufficient++;
           retractedAll.push(...r.retracted);
         }
+        enrollProspectiveEpisodes(db, config, Math.floor(Date.now() / 1000));
         emit(flags, { timeframe: tf, pools: pools.length, insufficientPools: insufficient, signals, retractedSignalIds: retractedAll },
           `Excavated ${pools.length} pools (${tf}): ${signals} signal(s), ${insufficient} insufficient-history, retracted ${retractedAll.length} stale.`);
         break;
@@ -264,6 +267,7 @@ async function main(): Promise<void> {
       const pool = getPoolByAddress(db, config.network, address);
       if (!pool) fail(`pool not in database: ${address} — run 'atlas ingest ${address}' first`);
       const r = excavatePool(db, config, pool, tf);
+      enrollProspectiveEpisodes(db, config, Math.floor(Date.now() / 1000));
       if (r.insufficient) {
         emit(flags, { poolAddress: address, timeframe: tf, candles: r.candles, finalCandles: r.finalCandles, minCandles: params.minCandles, retractedSignalIds: r.retracted, signals: [] },
           `Pool ${address} has only ${r.finalCandles} final ${tf === "day" ? "daily" : "hourly"} candles (minimum ${params.minCandles}). No signals evaluated — insufficient history, not a negative finding.${r.retracted.length ? ` Retracted stale signal(s): ${r.retracted.join(", ")}.` : ""}`);
@@ -306,6 +310,7 @@ async function main(): Promise<void> {
         allResults.push(...run.results);
         allErrors.push(...run.errors);
       }
+      enrollProspectiveEpisodes(db, config, now);
       const reevaluated = allResults.filter((r) => r.reevaluated).length;
       const stats = patternStats(allResults.map((r) => r.label));
       emit(flags, { timeframes: tfs, evaluated: allResults, reevaluated, errors: allErrors, stats },
@@ -406,7 +411,9 @@ async function main(): Promise<void> {
       break;
     }
     case "prospective": {
-      const prospective = prospectiveCandidateStats(db, config, Math.floor(Date.now() / 1000));
+      const nowTs = Math.floor(Date.now() / 1000);
+      enrollProspectiveEpisodes(db, config, nowTs);
+      const prospective = prospectiveCandidateStats(db, config, nowTs);
       emit(flags, prospective, formatProspectiveStats(prospective).join("\n"));
       break;
     }

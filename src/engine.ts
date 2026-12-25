@@ -61,7 +61,7 @@ export function isFinalObserved(c: CandleRow, timeframe: Timeframe, nowTs: numbe
   const realNow = Math.floor(Date.now() / 1000);
   return Number.isFinite(ing)
     && ing >= c.timestamp + PERIOD_SECONDS[timeframe]
-    && ing <= Math.max(nowTs, realNow) + INGESTED_AT_FUTURE_SKEW_SECONDS;
+    && ing <= Math.max(nowTs, realNow) + INGESTED_AT_FUTURE_SKEW_SECONDS; // caller future nowTs cannot legitimize future provenance (A-11)
 }
 
 /** The only candle set any feature/detection/match computation may use:
@@ -380,6 +380,13 @@ export function evaluateOutcome(
   // Latest OBSERVED liquidity: null-liquidity snapshots are not observations.
   const liqObs = snapshotsAfter
     .filter((s) => s.timestamp > eventTimestamp && s.timestamp <= eventTimestamp + windowPeriods * periodSeconds)
+    // Provenance (A-11/H-2 sibling): future-stamped or backfilled
+    // snapshots (ingested >7d after window end) are not observations.
+    .filter((s) => {
+      const ing = Date.parse(s.ingested_at) / 1000;
+      return Number.isFinite(ing)
+        && ing <= eventTimestamp + windowPeriods * periodSeconds + 7 * 86400;
+    })
     .filter((s) => s.liquidity_usd !== null && Number.isFinite(s.liquidity_usd) && (s.liquidity_usd as number) >= 0)
     .sort((a, b) => a.timestamp - b.timestamp);
   const latestLiquidity = liqObs.length > 0 ? liqObs[liqObs.length - 1].liquidity_usd : null;

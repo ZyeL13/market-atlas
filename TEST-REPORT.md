@@ -1,3 +1,15 @@
+# Test Report — Market Atlas v1.8.0 re-audit fix (v1.9.0)
+
+Date: 2026-12-25 (WIB). Engine atlas-engine/1.7.0, eval atlas-eval/2.0.0, schema v7.
+
+## Result: 178 tests, 178 pass, 0 fail, 0 skipped, 0 todo
+
+New: AR(0.7) oracle (headline ~zero, matched-vs-ordinary manufactures lift, demoted/uninterpretable); auditor backfill trigger excluded (enrolled=0, counts only, survivorship caveat); genuine enrollment + cross-arm separation + edit hash-mismatch flagged + config cannot redefine; SMD pooled denominator / eligible-only caliper / cap disclosure; demo SIGPIPE helpers, --version/-v, future snapshot provenance, web per-cell survival, ack truncation.
+
+Live verification (2026-12-25 ~12:40 WIB): backup integrity ok; schema v7; `atlas prospective` enrolled=0/excluded=0 INSUFFICIENT counts-only; `atlas honesty` 27s, headline daily -3.8/+3.1pp, hourly -10.5/-7.2pp, matched demoted; `npm run demo` exit 0. Dist built before 13:18 WIB scan cron.
+
+Unverified: CLI `--llm` end-to-end real key; web visual rendering; shipped-raw rebuild not re-measured under v1.9.0; prospective bar unmet by design (enrolled=0). Not pushed.
+
 # Test Report — Market Atlas statistical-validity round (v1.8.0)
 
 Date: 2026-12-24 (WIB). Engine atlas-engine/1.7.0, eval atlas-eval/2.0.0, schema v6.

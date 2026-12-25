@@ -70,11 +70,29 @@ export class RateLimiter {
 function overview(db: DatabaseSync, config: AtlasConfig) {
   const stats = dbStats(db);
   // B-2: overview survival is filtered to the CURRENT evaluation
-  // version's ruler only — pooling versioned outcomes double-counts
-  // windows and mixes rulers. The ruler/version travel with the number.
-  const allOutcomes = db.prepare("SELECT outcome_label FROM outcomes WHERE evaluation_version = ?")
-    .all(config.evaluationVersion) as unknown as { outcome_label: string }[];
-  const survival = patternStats(allOutcomes.map((o) => o.outcome_label as OutcomeLabel));
+  // version's ruler only, and is NEVER pooled across windows or
+  // timeframes — a 7d SURVIVED + 14d DEAD_END for one signal is not
+  // "50% over 2 samples". Each (timeframe, window) cell gets its own
+  // patternStats; the ruler/version travel with the breakdown.
+  const outcomeRows = db.prepare(
+    `SELECT s.timeframe AS timeframe, o.window_periods AS window_periods, o.outcome_label AS outcome_label
+     FROM outcomes o JOIN signals s ON s.id = o.signal_id
+     WHERE o.evaluation_version = ?
+     ORDER BY s.timeframe ASC, o.window_periods ASC`,
+  ).all(config.evaluationVersion) as unknown as { timeframe: string; window_periods: number; outcome_label: string }[];
+  const cells = new Map<string, { timeframe: string; windowPeriods: number; labels: OutcomeLabel[] }>();
+  for (const r of outcomeRows) {
+    const key = `${r.timeframe}:${r.window_periods}`;
+    let cell = cells.get(key);
+    if (!cell) { cell = { timeframe: r.timeframe, windowPeriods: r.window_periods, labels: [] }; cells.set(key, cell); }
+    cell.labels.push(r.outcome_label as OutcomeLabel);
+  }
+  const survivalByTimeframeWindow = [...cells.values()].map((c) => ({
+    timeframe: c.timeframe,
+    windowPeriods: c.windowPeriods,
+    windowLabel: `${c.windowPeriods}${c.timeframe === "hour" ? "h" : "d"}`,
+    ...patternStats(c.labels),
+  }));
   const recent = listSignals(db, 10).map((s) => {
     const pool = getPoolById(db, s.pool_id);
     return {
@@ -86,8 +104,17 @@ function overview(db: DatabaseSync, config: AtlasConfig) {
     };
   });
   return {
-    ...stats, byTimeframe: dbStatsByTimeframe(db), survival,
+    ...stats, byTimeframe: dbStatsByTimeframe(db), survivalByTimeframeWindow,
     survivalRuler: { evaluationVersion: config.evaluationVersion, ruler: rulerForEvaluationVersion(config.evaluationVersion) },
+    // Config-derived survival thresholds so the page text never hardcodes
+    // an eval version or dollar floor that config may have changed.
+    survivalConfig: {
+      evaluationVersion: config.evaluationVersion,
+      ruler: rulerForEvaluationVersion(config.evaluationVersion),
+      survivalMinVolumeUsd: config.survivalMinVolumeUsd,
+      survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
+      survivalRelativeVolumePct: config.survivalRelativeVolumePct,
+    },
     population: populationStats(db, config, Math.floor(Date.now() / 1000)),
     selectionBias: SELECTION_BIAS_NOTE, spikeDetectorNote: SPIKE_DETECTOR_NOTE,
     mechanicalBiasNote: MECHANICAL_BIAS_NOTE, recentSignals: recent,

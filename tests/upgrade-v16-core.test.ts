@@ -305,7 +305,7 @@ test("v1.6 matches/replay: partial-observed candidate excluded; stored baseline 
 test("v1.6 outcomes: window revision and threshold change recompute via fingerprint", () => {
   const { dir, db } = tempDb();
   try {
-    assert.equal(SCHEMA_VERSION, 6); // v1.7.0 migration 006 (versioned outcomes)
+    assert.equal(SCHEMA_VERSION, 7); // v1.9.0 migration 007 (prospective registry)
     const pool = upsertPool(db, { network: "solana", pool_address: "POOL" });
     insertCandles(db, Array.from({ length: 60 }, (_, d) => candle(pool.id, d, d === 30 ? 5000 : d > 30 ? 1200 : 1000)));
     const id = insertSignal(db, {

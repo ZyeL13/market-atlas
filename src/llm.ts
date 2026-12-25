@@ -4,7 +4,7 @@ import { parseTimeframe, type Timeframe } from "./timeframe.js";
 import { getOutcomes, getPoolById, getSignalById, parseEvidence, pickOutcome, utcNow } from "./db.js";
 import { sanitizeProviderString, sanitizeProviderAddress } from "./gecko.js";
 import { assertSafeBaseUrl } from "./config.js";
-import { patternStats, WILSON_Z } from "./engine.js";
+import { patternStats, WILSON_Z, SPIKE_DETECTOR_NOTE } from "./engine.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
 
@@ -75,6 +75,19 @@ export function capPayloadString(x: unknown, maxLen: number): string {
   return x.replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\ufeff]/g, " ").slice(0, maxLen);
 }
 
+/** Interpretation for the payload, with the spike-detector acknowledgement
+ * guaranteed WHOLE (v1.9 LOW): the stored interpretation embeds
+ * SPIKE_DETECTOR_NOTE after a long prefix, so a flat 500-char cap cut the
+ * ack mid-sentence. Cap only the prefix before the ack, then re-attach
+ * the canonical note verbatim; pre-ack (pre-v1.8) evidence gets the note
+ * appended so the payload never lacks it. */
+export function payloadInterpretation(x: unknown): string {
+  const raw = typeof x === "string" ? x : "";
+  const at = raw.indexOf(SPIKE_DETECTOR_NOTE);
+  const prefix = capPayloadString(at >= 0 ? raw.slice(0, at) : raw, 500).trimEnd();
+  return prefix ? `${prefix} ${SPIKE_DETECTOR_NOTE}` : SPIKE_DETECTOR_NOTE;
+}
+
 /** Build the ONLY data the LLM ever sees: aggregates + stored outcomes, no raw candles. */
 export function buildLlmPayload(db: DatabaseSync, signalId: number, config: AtlasConfig): LlmPayload {
   const signal = getSignalById(db, signalId);
@@ -131,7 +144,7 @@ export function buildLlmPayload(db: DatabaseSync, signalId: number, config: Atla
         survivalRelativeVolumePct: config.survivalRelativeVolumePct,
         survivalMinLiquidityUsd: config.survivalMinLiquidityUsd,
       },
-      interpretation: capPayloadString(evidence.interpretation, 500),
+      interpretation: payloadInterpretation(evidence.interpretation),
     },
     historicalMatches: replay.matchesAtDetectionTime.slice(0, 5).map((m) => ({
       date: capPayloadString(m.eventDate, 32), poolAddress: sanitizeProviderAddress(m.poolAddress) ?? "?", similarity: m.similarity,
