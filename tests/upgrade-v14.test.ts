@@ -149,8 +149,8 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     assert.equal(stats.signalCount, 1);
     assert.equal(stats.episodeCount, 1);
     const w7 = stats.windows.find((w) => w.windowPeriods === 7)!;
-    assert.equal(w7.raw.survivalRate, 0, "signal: mean $100 < $500 floor and < 10% of $5000");
-    assert.equal(w7.episodes.survivalRate, 0);
+    assert.equal(w7.raw.survivalRate, null, "tiny-n gated (F-A2)"); assert.equal(w7.raw.deadEnd, 1);
+    assert.equal(w7.episodes.survivalRate, null); assert.equal(w7.episodes.deadEnd, 1);
     // Eligible ordinary candles (i>=14, window elapsed, excl. day 30):
     // 7d: i=14..53 excl 30 = 39. v1.8.0 (H-1): ordinary controls are
     // sampled NON-OVERLAPPING with separation >= window (7d), not
@@ -162,7 +162,7 @@ test("null baseline + episodes + honesty on a known fixture (signal dies, base r
     assert.equal(w7.groups.ordinary.episodeCount, 7, "sampled days 14..56 step 7; day 56 window not yet elapsed, 6 conclusive");
     assert.equal(w7.nullBaseline.survived, 2);
     assert.equal(w7.nullBaseline.deadEnd, 4);
-    assert.equal(w7.nullBaseline.survivalRate, 2 / 6);
+    assert.equal(w7.nullBaseline.survivalRate, null); // 2/6 counts asserted above, rate gated
     assert.equal(w7.liftPp, null, "insufficient lift is not printed numerically");
     assert.equal(w7.liftVsOrdinary.sufficient, false);
     const w14 = stats.windows.find((w) => w.windowPeriods === 14)!;

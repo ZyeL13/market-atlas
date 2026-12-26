@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { rulerForEvaluationVersion, timeframeParams, type AtlasConfig } from "./config.js";
 import {
   dbStats, dbStatsByTimeframe, excavationCandleFingerprint, finalObservedCandleRows,
-  parseEvidence, type CandleRow, type SignalRow, type SnapshotRow, type ProspectiveEnrollmentRow,
+  parseEvidence, type CandleRow, type SignalRow, type SnapshotRow, type ProspectiveEnrollmentRow, type ProspectiveOutcomeFreezeRow,
 } from "./db.js";
 import {
   detectSignals, evaluateOutcome, isFinalObserved, patternStats, SPIKE_DETECTOR_NOTE,
@@ -172,9 +172,10 @@ export const PROSPECTIVE_CANDIDATE = {
   snapshotMaxAgeSeconds: 7 * 86400,
   episodeSeparationSeconds: 14 * 86400,
   provenanceEpsilonSeconds: 86400,
-  enrollmentDeadlineSeconds: 7 * 86400,
+  enrollmentDeadlineSeconds: 2 * 86400,
+  outcomeProvenanceBoundSeconds: 7 * 86400,
   definition:
-    "Daily spike (volume acceleration >= 3x nearest-14-valid-prior-candle baseline, completeness >= 0.8, VLR not FAIL) with close above baseline mean close, vs plain daily spikes (same gates, close at/below baseline mean close). Only episodes detected on/after 2026-12-25 UTC. Non-overlapping episodes across BOTH arms, separation >= 14d (primary window). Membership fixed by enrollment registry row created before the 7d outcome elapses, with pool first-seen and baseline/event inputs provenanced <= event+1d; backfill/discovery-after-outcome excluded, input-hash mismatch flagged/excluded. Bar: >=30 conclusive episodes/side and >=10 pools/side with pool-cluster CI; INSUFFICIENT (no numeric lift, never headline) until then.",
+    "Daily spike (volume acceleration >= 3x nearest-14-valid-prior-candle baseline, completeness >= 0.8, VLR not FAIL) with close above baseline mean close, vs plain daily spikes (same gates, close at/below baseline mean close). Only episodes detected on/after 2026-12-25 UTC. Non-overlapping episodes across BOTH arms, separation >= 14d (primary window). Membership fixed by hash-chained enrollment registry row created by event+2d (event candle final at event+1d; enrollment deadline tightened v1.10.0 so membership cannot be fixed after peeking at the 7d outcome), with pool first-seen and baseline/event inputs provenanced <= event+1d; backfill/discovery-after-outcome excluded, VLR-FAIL attempts recorded excluded, input/chain mismatch flagged/excluded, outcome labels frozen with bounded-provenance input fingerprints (inputs ingested <= window-end+7d). Bar: >=30 conclusive episodes/side and >=10 pools/side with non-degenerate pool-cluster AND time-block CIs; INSUFFICIENT (no numeric lift/rates, never headline) until then. Unkeyed hash chain detects edits/deletions unless the whole chain is recomputed — export/compare chain heads as external anchor.",
 } as const;
 
 export interface GroupWindowStats {
@@ -310,7 +311,11 @@ export interface ProspectiveStats {
   definition: string;
   ruleHash: string;
   params: Record<string, unknown>;
-  registry: { enrolled: number; excluded: number; flaggedInputMismatch: number; registryPresent: boolean };
+  registry: {
+    enrolled: number; excluded: number; flaggedInputMismatch: number; registryPresent: boolean;
+    frozenOutcomes: number; chainHead: string | null; freezeChainHead: string | null;
+    anchorNote: string;
+  };
   survivorshipCaveat: string;
   windows: ProspectiveWindowStats[];
 }
@@ -661,10 +666,16 @@ function balanceTable(
     const sPost = vals(signalPost), cPost = vals(controlPost);
     // Standard pooled within-group SD (NEW-2): combined-sample SD caps
     // |SMD| near 2 and understates large imbalance.
-    const varOf = (xs: number[]): number => xs.length ? meanSd(xs).sd ** 2 : 0;
-    const pooledSd = Math.sqrt((varOf(sPre) + varOf(cPre)) / 2) || 1;
+    const varOf = (xs: number[]): number => {
+      if (!xs.length) return 0;
+      const m = meanSd(xs).mean;
+      return xs.reduce((a, b) => a + (b - m) ** 2, 0) / xs.length;
+    };
+    const pooledSd = Math.sqrt((varOf(sPre) + varOf(cPre)) / 2);
+    // Near-constant covariate (F-A4): pooled SD ~0 makes SMD astronomic
+    // and meaningless — report null (balance undefined), never 1e15.
     const smd = (a: number[], b: number[]): number | null =>
-      a.length && b.length ? (meanSd(a).mean - meanSd(b).mean) / pooledSd : null;
+      a.length && b.length && pooledSd > 1e-9 ? (meanSd(a).mean - meanSd(b).mean) / pooledSd : null;
     return {
       covariate: cov.name,
       signalMeanPre: sPre.length ? meanSd(sPre).mean : null,
@@ -740,6 +751,10 @@ export function matchControlsOptimal(
       eligibleControl.add(ci); eligibleSignal.add(si);
     });
   });
+  // Scale over eligible rows, caliper SD capped at 2 covariate units
+  // (F-A4): caliper-infeasible extremes added to the control pool must
+  // not widen the scale without bound and manufacture a pair; ordinary
+  // eligible variation (SD ~1) still sets the caliper as before.
   const eligibleRows = [
     ...signals.filter((_, i) => eligibleSignal.has(i)),
     ...controls.filter((_, i) => eligibleControl.has(i)),
@@ -747,7 +762,8 @@ export function matchControlsOptimal(
   const sds = MATCH_COVARIATES.map((cov) => {
     const vals = eligibleRows.map(cov.value)
       .filter((v): v is number => v !== null && Number.isFinite(v));
-    return meanSd(vals).sd;
+    const sd = meanSd(vals).sd;
+    return cov.caliperSd !== null ? Math.min(sd, 2) : sd;
   });
   // Candidate edges per signal.
   const edges: { control: number; cost: number }[][] = signals.map(() => []);
@@ -1037,13 +1053,22 @@ function buildObservations(
   return { groups, prospectiveCandidate, prospectivePlainSpike };
 }
 
+/** Rate gating (F-A2/A-13): below the min-n bar (conclusive + pools),
+ * survivalRate/wilson95 are null in EVERY surface — JSON and web carry
+ * counts only, exactly like human formatting. */
+export function gatePatternStats(stats: PatternStats, conclusivePools: number): PatternStats {
+  if (stats.conclusive >= MIN_CONCLUSIVE_EPISODES && conclusivePools >= MIN_CLUSTER_POOLS) return stats;
+  return { ...stats, survivalRate: null, wilson95: null };
+}
+
 function groupWindowStats(sampled: Observation[], observationCount: number, w: number): GroupWindowStats {
   const labels = sampled.map((o) => o.labels.get(w)).filter((l): l is OutcomeLabel => l !== undefined);
+  const conclusivePools = new Set(conclusive(sampled, w).map((r) => r.poolId)).size;
   return {
-    episodes: patternStats(labels),
+    episodes: gatePatternStats(patternStats(labels), conclusivePools),
     episodeCount: sampled.length,
     observationCount,
-    conclusivePools: new Set(conclusive(sampled, w).map((r) => r.poolId)).size,
+    conclusivePools,
   };
 }
 
@@ -1069,6 +1094,7 @@ export const PROSPECTIVE_PARAMS = {
   episodeSeparationSeconds: PROSPECTIVE_CANDIDATE.episodeSeparationSeconds,
   provenanceEpsilonSeconds: PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds,
   enrollmentDeadlineSeconds: PROSPECTIVE_CANDIDATE.enrollmentDeadlineSeconds,
+  outcomeProvenanceBoundSeconds: PROSPECTIVE_CANDIDATE.outcomeProvenanceBoundSeconds,
   minConclusiveEpisodes: MIN_CONCLUSIVE_EPISODES,
   minClusterPools: MIN_CLUSTER_POOLS,
 } as const;
@@ -1143,18 +1169,22 @@ function prospectiveEpisodeInputs(pools: PoolData[], nowTs: number): Prospective
       if (f.completeness < PROSPECTIVE_CANDIDATE.minCompleteness) continue;
       if (f.volumeAccel === null || f.volumeAccel < PROSPECTIVE_CANDIDATE.volumeAccelMultiplier) continue;
       if (f.volumeBaseline === null || f.baselineMeanClose === null || f.baselineMeanClose === undefined) continue;
-      if (vlrStateOf(f.vlrAccel, PROSPECTIVE_CANDIDATE.vlrMultiplier) === "FAIL") continue;
+      const vlrFail = vlrStateOf(f.vlrAccel, PROSPECTIVE_CANDIDATE.vlrMultiplier) === "FAIL";
       const hashed = prospectiveInputHash(pool, f.timestamp);
       if (!hashed) continue;
       const firstSeen = Date.parse(pool.firstSeenAt) / 1000;
-      let flagReason: string | null = null;
-      if (!Number.isFinite(firstSeen) || firstSeen > f.timestamp + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds) {
+      let flagReason: string | null = vlrFail
+        ? "VLR FAIL at event (recorded excluded; deleting the FAIL snapshot cannot erase this row)"
+        : null;
+      if (flagReason !== null) {
+        // VLR-FAIL exclusion stands regardless of provenance/deadline.
+      } else if (!Number.isFinite(firstSeen) || firstSeen > f.timestamp + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds) {
         flagReason = "pool discovered after event+1d (backfill/discovery-after-event)";
       } else if (!Number.isFinite(hashed.provenanceTs)
         || hashed.provenanceTs > f.timestamp + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds) {
         flagReason = "baseline/event inputs ingested after event+1d (backfilled history)";
       } else if (nowTs > f.timestamp + PROSPECTIVE_CANDIDATE.enrollmentDeadlineSeconds) {
-        flagReason = "enrollment attempted after 7d outcome window elapsed";
+        flagReason = "enrollment attempted after event+2d deadline (membership must be fixed before outcome peek)";
       }
       out.push({
         pool, eventTs: f.timestamp,
@@ -1173,35 +1203,119 @@ function prospectiveRegistryPresent(db: DatabaseSync): boolean {
     .get() !== undefined;
 }
 
+export const PROSPECTIVE_CHAIN_GENESIS = "GENESIS";
+export const PROSPECTIVE_ANCHOR_NOTE =
+  "Hash chain is unkeyed: it detects edits/deletions/reordering unless the whole chain is recomputed by someone with DB write access. Record chainHead/freezeChainHead externally (anchor) to detect even that; tail deletion is only detectable against an anchored head.";
+
+type EnrollmentFields = Omit<ProspectiveEnrollmentRow, "id" | "prev_hash" | "row_hash">;
+export function prospectiveRowHash(prevHash: string, r: EnrollmentFields): string {
+  return createHash("sha256").update(JSON.stringify({
+    v: 1, prevHash, pool_id: r.pool_id, pool_address: r.pool_address,
+    event_ts: r.event_ts, arm: r.arm, rule_hash: r.rule_hash,
+    params_json: r.params_json, input_hash: r.input_hash,
+    provenance_ts: r.provenance_ts, enrolled_at: r.enrolled_at,
+    status: r.status, flag_reason: r.flag_reason,
+  })).digest("hex");
+}
+type FreezeFields = Omit<ProspectiveOutcomeFreezeRow, "id" | "prev_hash" | "row_hash">;
+export function prospectiveFreezeHash(prevHash: string, r: FreezeFields): string {
+  return createHash("sha256").update(JSON.stringify({
+    v: 1, prevHash, enrollment_id: r.enrollment_id,
+    window_periods: r.window_periods, label: r.label,
+    outcome_hash: r.outcome_hash, recorded_at: r.recorded_at,
+  })).digest("hex");
+}
+
+/** Bounded outcome inputs (H-2 residual): only candles/snapshots ingested
+ * <= window-end+7d can enter a prospective label, so late backfill
+ * (E+100) can never convert INCONCLUSIVE to SURVIVED at readout. */
+function prospectiveOutcome(
+  pool: PoolData, eventTs: number, w: number,
+  baselineVolumeUsd: number, eventVolume: number, frozen: AtlasConfig, nowTs: number,
+): { label: OutcomeLabel; hash: string } {
+  const windowEnd = eventTs + w * 86400;
+  const bound = windowEnd + PROSPECTIVE_CANDIDATE.outcomeProvenanceBoundSeconds;
+  const ingestedBy = (iso: string): boolean => {
+    const t = Date.parse(iso) / 1000;
+    return Number.isFinite(t) && t <= bound;
+  };
+  const candles = windowSlice(pool.candles, eventTs, windowEnd).filter((c) => ingestedBy(c.ingested_at));
+  const snaps = pool.snaps.filter((x) =>
+    x.timestamp > eventTs && x.timestamp <= windowEnd && ingestedBy(x.ingested_at));
+  const label = evaluateOutcome(eventTs, eventVolume, candles, snaps, w, frozen, "day",
+    { baselineVolumeUsd, evaluationVersion: PROSPECTIVE_CANDIDATE.evaluationVersion, nowTs }).label;
+  const hash = createHash("sha256").update(JSON.stringify({
+    v: 1, ruleHash: PROSPECTIVE_RULE_HASH, poolAddress: pool.address, eventTs,
+    windowPeriods: w, baselineVolumeUsd, eventVolume,
+    candles: candles.map((c) => [c.timestamp, c.open, c.high, c.low, c.close, c.volume, c.ingested_at]),
+    snapshots: snaps.map((x) => [x.timestamp, x.liquidity_usd, x.volume_24h, x.price_usd, x.ingested_at]),
+  })).digest("hex");
+  return { label, hash };
+}
+
+function prospectiveFreezesPresent(db: DatabaseSync): boolean {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='prospective_outcome_freezes'")
+    .get() !== undefined;
+}
+function loadFreezes(db: DatabaseSync): ProspectiveOutcomeFreezeRow[] {
+  if (!prospectiveFreezesPresent(db)) return [];
+  return db.prepare("SELECT * FROM prospective_outcome_freezes ORDER BY id ASC")
+    .all() as unknown as ProspectiveOutcomeFreezeRow[];
+}
+/** Verify a hash chain in id order. Returns ids from the first break
+ * onward (a break invalidates the segment after it) plus head hash. */
+function verifyChain<T extends { id: number; prev_hash: string | null; row_hash: string | null }>(
+  rows: T[], hashOf: (prev: string, r: T) => string,
+): { badIds: Set<number>; head: string | null } {
+  const bad = new Set<number>();
+  let prev = PROSPECTIVE_CHAIN_GENESIS;
+  let broken = false;
+  for (const r of rows) {
+    if (broken || r.prev_hash !== prev || r.row_hash === null || r.row_hash !== hashOf(prev, r)) {
+      broken = true;
+      bad.add(r.id);
+    }
+    prev = r.row_hash ?? `LEGACY-UNCHAINED:${r.id}`;
+  }
+  return { badIds: bad, head: rows.length ? rows[rows.length - 1].row_hash : null };
+}
+
 /**
- * Enroll genuinely prospective episodes. Called from write paths
- * (scan/ingest/excavate/evaluate/prospective CLI) so membership is
- * fixed before the 7d outcome elapses. Existing rows are immutable:
- * later backfill/revision can never create, move, or remove an
- * enrolled episode — readout flags input-hash mismatches instead.
+ * Enroll genuinely prospective episodes + freeze elapsed outcome labels.
+ * Called from write paths (scan/ingest/excavate/evaluate/prospective CLI).
+ * Membership deadline is event+2d (event candle final at event+1d), so
+ * membership is fixed before the 7d outcome can be peeked. Enrollment
+ * rows are append-only hash-chained; outcome freezes are recorded the
+ * first write-path pass after a window is conclusive (or after the
+ * provenance bound passes), fingerprinting bounded outcome inputs.
  */
 export function enrollProspectiveEpisodes(
   db: DatabaseSync, config: AtlasConfig, nowTs: number,
-): { enrolled: number; excluded: number; alreadyRecorded: number } {
-  if (!prospectiveRegistryPresent(db)) return { enrolled: 0, excluded: 0, alreadyRecorded: 0 };
+): { enrolled: number; excluded: number; alreadyRecorded: number; frozenOutcomes: number } {
+  if (!prospectiveRegistryPresent(db)) return { enrolled: 0, excluded: 0, alreadyRecorded: 0, frozenOutcomes: 0 };
   const pools = loadPools(db, config, "day", nowTs, []);
   const inputs = prospectiveEpisodeInputs(pools, nowTs);
   const existing = db.prepare(
-    "SELECT * FROM prospective_enrollments WHERE rule_hash = ? ORDER BY event_ts ASC",
-  ).all(PROSPECTIVE_RULE_HASH) as unknown as ProspectiveEnrollmentRow[];
-  const recorded = new Set(existing.map((r) => `${r.pool_id}:${r.event_ts}`));
+    "SELECT * FROM prospective_enrollments ORDER BY id ASC",
+  ).all() as unknown as ProspectiveEnrollmentRow[];
+  const recorded = new Set(existing
+    .filter((r) => r.rule_hash === PROSPECTIVE_RULE_HASH)
+    .map((r) => `${r.pool_id}:${r.event_ts}`));
   const enrolledByPool = new Map<number, number[]>();
   for (const r of existing) {
-    if (r.status !== "enrolled") continue;
+    if (r.status !== "enrolled" || r.rule_hash !== PROSPECTIVE_RULE_HASH) continue;
     const list = enrolledByPool.get(r.pool_id) ?? [];
     list.push(r.event_ts);
     enrolledByPool.set(r.pool_id, list);
   }
+  let chainHead = existing.length
+    ? (existing[existing.length - 1].row_hash ?? `LEGACY-UNCHAINED:${existing[existing.length - 1].id}`)
+    : PROSPECTIVE_CHAIN_GENESIS;
   const insert = db.prepare(
     `INSERT OR IGNORE INTO prospective_enrollments
      (pool_id, pool_address, event_ts, arm, rule_hash, params_json, input_hash,
-      provenance_ts, enrolled_at, status, flag_reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      provenance_ts, enrolled_at, status, flag_reason, prev_hash, row_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   let enrolled = 0, excluded = 0, alreadyRecorded = 0;
   for (const input of inputs) {
@@ -1211,18 +1325,27 @@ export function enrollProspectiveEpisodes(
     let flagReason = input.flagReason;
     if (status === "enrolled") {
       const prior = enrolledByPool.get(input.pool.poolId) ?? [];
-      // Cross-arm non-overlap (P-4): one episode set per pool, both arms.
       if (prior.some((ts) => Math.abs(ts - input.eventTs) < PROSPECTIVE_CANDIDATE.episodeSeparationSeconds)) {
         status = "excluded";
         flagReason = "within 14d separation of an enrolled episode (cross-arm non-overlap)";
       }
     }
+    const fields: EnrollmentFields = {
+      pool_id: input.pool.poolId, pool_address: input.pool.address,
+      event_ts: input.eventTs, arm: input.arm, rule_hash: PROSPECTIVE_RULE_HASH,
+      params_json: JSON.stringify(PROSPECTIVE_PARAMS), input_hash: input.inputHash,
+      provenance_ts: Math.floor(input.provenanceTs), enrolled_at: nowTs,
+      status, flag_reason: flagReason,
+    };
+    const rowHash = prospectiveRowHash(chainHead, fields);
     const res = insert.run(
-      input.pool.poolId, input.pool.address, input.eventTs, input.arm,
-      PROSPECTIVE_RULE_HASH, JSON.stringify(PROSPECTIVE_PARAMS), input.inputHash,
-      Math.floor(input.provenanceTs), nowTs, status, flagReason,
+      fields.pool_id, fields.pool_address, fields.event_ts, fields.arm,
+      fields.rule_hash, fields.params_json, fields.input_hash,
+      fields.provenance_ts, fields.enrolled_at, fields.status, fields.flag_reason,
+      chainHead, rowHash,
     ) as unknown as { changes: number };
     if (res.changes > 0) {
+      chainHead = rowHash;
       recorded.add(key);
       if (status === "enrolled") {
         enrolled++;
@@ -1232,43 +1355,127 @@ export function enrollProspectiveEpisodes(
       } else excluded++;
     }
   }
-  return { enrolled, excluded, alreadyRecorded };
+  // Freeze outcome labels for enrolled rows (first conclusive pass).
+  let frozenOutcomes = 0;
+  if (prospectiveFreezesPresent(db)) {
+    const rows = db.prepare(
+      "SELECT * FROM prospective_enrollments WHERE rule_hash = ? AND status = 'enrolled' ORDER BY id ASC",
+    ).all(PROSPECTIVE_RULE_HASH) as unknown as ProspectiveEnrollmentRow[];
+    const freezes = loadFreezes(db);
+    const frozenKeys = new Set(freezes.map((f) => `${f.enrollment_id}:${f.window_periods}`));
+    let freezeHead = freezes.length
+      ? freezes[freezes.length - 1].row_hash : PROSPECTIVE_CHAIN_GENESIS;
+    const poolById = new Map(pools.map((p) => [p.poolId, p]));
+    const frozenCfg = frozenProspectiveConfig(config);
+    const insertFreeze = db.prepare(
+      `INSERT OR IGNORE INTO prospective_outcome_freezes
+       (enrollment_id, window_periods, label, outcome_hash, recorded_at, prev_hash, row_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const row of rows) {
+      const pool = poolById.get(row.pool_id);
+      if (!pool) continue;
+      const hashed = prospectiveInputHash(pool, row.event_ts);
+      if (!hashed || hashed.hash !== row.input_hash) continue; // flagged at readout, never frozen
+      const features = computeFeatures(pool.candles, pool.snaps, PROSPECTIVE_CANDIDATE.baselinePeriods, 86400);
+      const f = features.find((x) => x.timestamp === row.event_ts);
+      if (!f || f.volumeBaseline === null) continue;
+      for (const w of PROSPECTIVE_CANDIDATE.windowsPeriods) {
+        if (frozenKeys.has(`${row.id}:${w}`)) continue;
+        const windowEnd = row.event_ts + w * 86400;
+        if (nowTs < windowEnd) continue;
+        const outcome = prospectiveOutcome(pool, row.event_ts, w, f.volumeBaseline, f.volume, frozenCfg, nowTs);
+        const boundPassed = nowTs > windowEnd + PROSPECTIVE_CANDIDATE.outcomeProvenanceBoundSeconds;
+        if (outcome.label === "INCONCLUSIVE" && !boundPassed) continue;
+        const fields: FreezeFields = {
+          enrollment_id: row.id, window_periods: w, label: outcome.label,
+          outcome_hash: outcome.hash, recorded_at: nowTs,
+        };
+        const rowHash = prospectiveFreezeHash(freezeHead, fields);
+        const res = insertFreeze.run(fields.enrollment_id, fields.window_periods,
+          fields.label, fields.outcome_hash, fields.recorded_at, freezeHead, rowHash,
+        ) as unknown as { changes: number };
+        if (res.changes > 0) { freezeHead = rowHash; frozenOutcomes++; }
+      }
+    }
+  }
+  return { enrolled, excluded, alreadyRecorded, frozenOutcomes };
 }
 
 function prospectiveStatsFromRegistry(
   db: DatabaseSync, config: AtlasConfig, nowTs: number,
 ): ProspectiveStats {
   const present = prospectiveRegistryPresent(db);
-  const rows = present
-    ? db.prepare("SELECT * FROM prospective_enrollments WHERE rule_hash = ? ORDER BY event_ts ASC, pool_id ASC")
-      .all(PROSPECTIVE_RULE_HASH) as unknown as ProspectiveEnrollmentRow[]
+  const allRows = present
+    ? db.prepare("SELECT * FROM prospective_enrollments ORDER BY id ASC")
+      .all() as unknown as ProspectiveEnrollmentRow[]
     : [];
+  const rows = allRows.filter((r) => r.rule_hash === PROSPECTIVE_RULE_HASH);
+  const chain = verifyChain(allRows, (prev, r) => prospectiveRowHash(prev, r));
+  const freezes = loadFreezes(db);
+  const freezeChain = verifyChain(freezes, (prev, r) => prospectiveFreezeHash(prev, r));
+  const freezeByKey = new Map(freezes.map((f) => [`${f.enrollment_id}:${f.window_periods}`, f]));
   const pools = loadPools(db, config, "day", nowTs, []);
   const poolById = new Map(pools.map((p) => [p.poolId, p]));
   const frozen = frozenProspectiveConfig(config);
   let flaggedInputMismatch = 0;
   const counted: { row: ProspectiveEnrollmentRow; obs: Observation }[] = [];
+  const countedByPool = new Map<number, number[]>();
   for (const row of rows) {
     if (row.status !== "enrolled") continue;
     const pool = poolById.get(row.pool_id);
     const hashed = pool ? prospectiveInputHash(pool, row.event_ts) : null;
-    if (!pool || !hashed || hashed.hash !== row.input_hash || row.pool_address !== pool.address) {
+    const features = pool
+      ? computeFeatures(pool.candles, pool.snaps, PROSPECTIVE_CANDIDATE.baselinePeriods, 86400)
+      : [];
+    const f = features.find((x) => x.timestamp === row.event_ts);
+    const paramsHashOk = (() => {
+      try {
+        return createHash("sha256").update(JSON.stringify(JSON.parse(row.params_json))).digest("hex") === row.rule_hash
+          && row.params_json === JSON.stringify(PROSPECTIVE_PARAMS);
+      } catch { return false; }
+    })();
+    const firstSeen = pool ? Date.parse(pool.firstSeenAt) / 1000 : NaN;
+    const armOk = f !== undefined && f.baselineMeanClose !== null && f.baselineMeanClose !== undefined
+      && row.arm === (f.close > f.baselineMeanClose ? "candidate" : "plainSpike");
+    const priorCounted = countedByPool.get(row.pool_id) ?? [];
+    const separationOk = !priorCounted.some(
+      (ts) => Math.abs(ts - row.event_ts) < PROSPECTIVE_CANDIDATE.episodeSeparationSeconds);
+    if (!pool || !hashed || hashed.hash !== row.input_hash || row.pool_address !== pool.address
+      || chain.badIds.has(row.id)
+      || row.event_ts < PROSPECTIVE_CANDIDATE.startTs
+      || row.enrolled_at > row.event_ts + PROSPECTIVE_CANDIDATE.enrollmentDeadlineSeconds
+      || row.enrolled_at < row.event_ts + 86400
+      || row.enrolled_at > nowTs + 300
+      || row.provenance_ts > row.event_ts + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds
+      || !Number.isFinite(firstSeen)
+      || firstSeen > row.event_ts + PROSPECTIVE_CANDIDATE.provenanceEpsilonSeconds
+      || !paramsHashOk || !armOk || !separationOk
+      || !f || f.volumeBaseline === null) {
       flaggedInputMismatch++;
       continue;
     }
-    const features = computeFeatures(pool.candles, pool.snaps, PROSPECTIVE_CANDIDATE.baselinePeriods, 86400);
-    const f = features.find((x) => x.timestamp === row.event_ts);
-    if (!f || f.volumeBaseline === null) { flaggedInputMismatch++; continue; }
     const labels = new Map<number, OutcomeLabel>();
+    let freezeMismatch = false;
     for (const w of PROSPECTIVE_CANDIDATE.windowsPeriods) {
       const windowEnd = row.event_ts + w * 86400;
       if (nowTs < windowEnd) continue;
-      labels.set(w, evaluateOutcome(row.event_ts, f.volume,
-        windowSlice(pool.candles, row.event_ts, windowEnd),
-        pool.snaps.filter((x) => x.timestamp > row.event_ts && x.timestamp <= windowEnd),
-        w, frozen, "day",
-        { baselineVolumeUsd: f.volumeBaseline, evaluationVersion: PROSPECTIVE_CANDIDATE.evaluationVersion, nowTs }).label);
+      const outcome = prospectiveOutcome(pool, row.event_ts, w, f.volumeBaseline, f.volume, frozen, nowTs);
+      const freeze = freezeByKey.get(`${row.id}:${w}`);
+      if (freeze) {
+        if (freezeChain.badIds.has(freeze.id)
+          || freeze.recorded_at < windowEnd || freeze.recorded_at > nowTs + 300
+          || freeze.outcome_hash !== outcome.hash || freeze.label !== outcome.label) {
+          freezeMismatch = true;
+          break;
+        }
+        labels.set(w, freeze.label as OutcomeLabel);
+      } else {
+        labels.set(w, outcome.label);
+      }
     }
+    if (freezeMismatch) { flaggedInputMismatch++; continue; }
+    countedByPool.set(row.pool_id, [...priorCounted, row.event_ts]);
     counted.push({
       row,
       obs: {
@@ -1299,8 +1506,8 @@ function prospectiveStatsFromRegistry(
       lift,
       barMet: lift.sufficient,
       verdict: lift.sufficient
-        ? "BAR MET (enrollment-registered before outcome elapsed; still not a headline until replicated)"
-        : `INSUFFICIENT — counts only, no rates/lift printed (conclusive candidate=${lift.conclusiveSignal}, plain spike=${lift.conclusiveControl}, pools candidate=${lift.signalPools}, plain=${lift.controlPools}; need >=${MIN_CONCLUSIVE_EPISODES}/${MIN_CONCLUSIVE_EPISODES} and >=${MIN_CLUSTER_POOLS}/${MIN_CLUSTER_POOLS})`,
+        ? "BAR MET (enrollment-registered by event+2d, labels frozen; still not a headline until replicated)"
+        : `INSUFFICIENT — counts only, no rates/lift printed (conclusive candidate=${lift.conclusiveSignal}, plain spike=${lift.conclusiveControl}, pools candidate=${lift.signalPools}, plain=${lift.controlPools}; need >=${MIN_CONCLUSIVE_EPISODES}/${MIN_CONCLUSIVE_EPISODES} and >=${MIN_CLUSTER_POOLS}/${MIN_CLUSTER_POOLS} per side AND non-degenerate pool-cluster + time-block CIs)`,
     };
   });
   return {
@@ -1314,14 +1521,18 @@ function prospectiveStatsFromRegistry(
       excluded: rows.filter((r) => r.status === "excluded").length,
       flaggedInputMismatch,
       registryPresent: present,
+      frozenOutcomes: freezes.length,
+      chainHead: chain.head,
+      freezeChainHead: freezeChain.head,
+      anchorNote: PROSPECTIVE_ANCHOR_NOTE,
     },
     survivorshipCaveat: PROSPECTIVE_SURVIVORSHIP_CAVEAT,
     windows,
   };
 }
 
-/** Standalone prospective readout (CLI `atlas prospective` enrolls first
- * on its write path, then reads the registry; honesty/status read only). */
+/** Standalone prospective readout (CLI `atlas prospective` enrolls/freezes
+ * first on its write path, then reads the registry; honesty/status read only). */
 export function prospectiveCandidateStats(
   db: DatabaseSync, config: AtlasConfig, nowTs: number,
 ): ProspectiveStats {
@@ -1386,8 +1597,12 @@ export function timeframePopulationStats(
         if (l !== undefined) { episodeLabels.push(l); break; }
       }
     }
-    const raw = patternStats(rawLabels);
-    const episodeStats = patternStats(episodeLabels);
+    const rawPools = new Set(signals.filter((sg) => {
+      const l = recomputed.get(`${sg.id}:${w}`);
+      return l === "SURVIVED" || l === "DEAD_END";
+    }).map((sg) => sg.pool_id)).size;
+    const raw = gatePatternStats(patternStats(rawLabels), rawPools);
+    const episodeStats = gatePatternStats(patternStats(episodeLabels), rawPools);
     const groups: Record<ControlGroup, GroupWindowStats> = {
       signal: groupWindowStats(sampled.signal, observations.signal.length, w),
       ordinary: groupWindowStats(sampled.ordinary, observations.ordinary.length, w),
@@ -1420,7 +1635,7 @@ export function timeframePopulationStats(
         ...s,
         episodeCount: stats.episodeCount,
         conclusive: stats.episodes.conclusive,
-        survivalRate: stats.episodes.survivalRate,
+        survivalRate: stats.conclusivePools >= MIN_CLUSTER_POOLS ? stats.episodes.survivalRate : null,
         liftVsOrdinary: computeLiftStats(sampled.signal, alt, w, { ...liftOpts, headline: false }),
       };
     });
@@ -1433,7 +1648,9 @@ export function timeframePopulationStats(
         g, sampled[g].filter(inSplit),
       ])) as Record<ControlGroup, Observation[]>;
       const splitGroups = Object.fromEntries((Object.keys(sampled) as ControlGroup[]).map((g) => [
-        g, patternStats(splitObs[g].map((o) => o.labels.get(w)).filter((l): l is OutcomeLabel => l !== undefined)),
+        g, gatePatternStats(
+          patternStats(splitObs[g].map((o) => o.labels.get(w)).filter((l): l is OutcomeLabel => l !== undefined)),
+          new Set(conclusive(splitObs[g], w).map((r) => r.poolId)).size),
       ])) as Record<ControlGroup, PatternStats>;
       const liftOrd = computeLiftStats(splitObs.signal, splitObs.ordinary, w, { ...liftOpts, headline: false });
       const liftPm = computeLiftStats(splitObs.signal, splitObs.priceMovedSpike, w, { ...liftOpts, headline: false });
@@ -1461,7 +1678,7 @@ export function timeframePopulationStats(
           .filter((l): l is OutcomeLabel => l !== undefined));
         const stratumPools = new Set(conclusive(inStratum, w).map((r) => r.poolId)).size;
         strata.push({
-          dimension, key, stats, pools: stratumPools,
+          dimension, key, stats: gatePatternStats(stats, stratumPools), pools: stratumPools,
           sufficient: stats.conclusive >= MIN_CONCLUSIVE_EPISODES && stratumPools >= MIN_CLUSTER_POOLS,
         });
       }
@@ -1477,7 +1694,15 @@ export function timeframePopulationStats(
       liftVsOrdinary, liftVsPriceMoved,
       matchedVsOrdinary, matchedVsPriceMoved,
       ordinarySensitivity, walkForward, strata,
-      comparisonsComputed: 4 + ordinarySensitivity.length + walkForward.length * 2 + strata.length + (timeframe === "day" ? PROSPECTIVE_CANDIDATE.windowsPeriods.length : 0),
+      // True count (F-A2): every lift AND rate object computed this
+      // window — 4 lifts (vs ordinary/price-moved + 2 matched) + 6 group/
+      // raw/episode/null rates + sensitivity (lift+rate each) + holdout
+      // (2 lifts + 3 group rates per split) + strata rates; prospective
+      // (lift + 2 rates per window) allocated to the primary daily window.
+      comparisonsComputed: 4 + 6 + ordinarySensitivity.length * 2
+        + walkForward.length * 5 + strata.length
+        + (timeframe === "day" && w === maxWindow
+          ? PROSPECTIVE_CANDIDATE.windowsPeriods.length * 3 : 0),
     };
   });
   const poolsWithCandles = (db.prepare("SELECT COUNT(DISTINCT pool_id) AS n FROM candles WHERE timeframe = ?").get(timeframe) as unknown as { n: number }).n;
@@ -1564,13 +1789,14 @@ const liftCiStr = (l: LiftStats): string => {
   const block = l.ci95TimeBlockPp
     ? `time-block 95% CI [${liftStr(l.ci95TimeBlockPp.lower)} to ${liftStr(l.ci95TimeBlockPp.upper)}]`
     : "time-block CI n/a";
-  return `${liftStr(l.liftPp)} (${pool}; ${block}${l.bothCisExcludeZero ? "; both exclude 0" : "; CIs do not both exclude 0"})`;
+  return `${liftStr(l.liftPp)} (${pool}; ${block}${l.bothCisExcludeZero ? "; both exclude 0 — still not conclusive under a global single-regime shock, which defeats both CIs" : "; CIs do not both exclude 0"})`;
 };
 
 export function formatProspectiveStats(p: ProspectiveStats): string[] {
   const lines = [
     `Prospective candidate (frozen ${p.frozenAt}, rule_hash=${p.ruleHash.slice(0, 12)}…, enrollment-registry membership only, episodes on/after ${new Date(p.startTs * 1000).toISOString().slice(0, 10)} UTC; never headline before the bar): ${p.definition}`,
-    `  registry: enrolled=${p.registry.enrolled}, excluded=${p.registry.excluded}, flagged input-hash mismatch=${p.registry.flaggedInputMismatch}${p.registry.registryPresent ? "" : " (registry table absent — pre-v7 DB opened read-only; enroll via a write command)"}`,
+    `  registry: enrolled=${p.registry.enrolled}, excluded=${p.registry.excluded}, flagged mismatch=${p.registry.flaggedInputMismatch}, frozen outcomes=${p.registry.frozenOutcomes}, chainHead=${p.registry.chainHead?.slice(0, 12) ?? "none"}…, freezeChainHead=${p.registry.freezeChainHead?.slice(0, 12) ?? "none"}…${p.registry.registryPresent ? "" : " (registry table absent — pre-v7 DB opened read-only; enroll via a write command)"}`,
+    `  ${p.registry.anchorNote}`,
     `  ${p.survivorshipCaveat}`,
   ];
   for (const w of p.windows) {
@@ -1637,7 +1863,7 @@ export function formatPopulationStats(stats: TimeframePopulationStats): string[]
       : `${s.dimension}=${s.key} INSUFFICIENT (n=${s.stats.conclusive}, pools=${s.pools}; rate not printed)`,
     ).join(" · ");
     if (strata) lines.push(`    signal strata (Wilson CI + min-n gate; VLR FAIL stratum is structurally impossible for signals — FAIL blocks detection): ${strata}`);
-    lines.push(`    multiplicity: ${w.comparisonsComputed} lifts computed this window; only the predeclared primary (headline, longest window) is headlineable.`);
+    lines.push(`    multiplicity: ${w.comparisonsComputed} lift/rate comparisons computed this window; only the predeclared primary (headline, longest window) is headlineable.`);
   }
   if (stats.prospective) lines.push(...formatProspectiveStats(stats.prospective).map((l) => `  ${l}`));
   return lines;
@@ -1716,7 +1942,7 @@ export function honestyReport(db: DatabaseSync, config: AtlasConfig, nowTs: numb
       "atlas-eval/2.0.0 ruler: post-event mean vs PRE-EVENT baseline. Legacy-ruler outcomes (<=1.4.0, % of event volume) are kept versioned and are not comparable to 2.0.0 rates. The ruler is a function of the stamped evaluation version everywhere.",
       "Matched controls are NON-HEADLINE sensitivity only: matched-vs-ordinary is NOT selection-adjusted (accel support disjoint; AR(0.7) autocorrelated-volume null manufactures +11.7/+12.5pp, common-shock +6.8/+8.6pp) and live matched-vs-ordinary numbers are uninterpretable as lift evidence. Optimal assignment within retained candidate graph (cap disclosed when binding), exact strata, calipers over eligible rows only, standard pooled-SD SMD; balance achieved only if max |SMD| post <= 0.1, otherwise the balance claim is withdrawn.",
       `Minimum-sample policy: lifts with <${MIN_CONCLUSIVE_EPISODES} conclusive episodes per side or <${MIN_CLUSTER_POOLS} pools per side are INSUFFICIENT, the lift is not printed numerically, and strata below the same bar print no rate.`,
-      "Temporal holdout cutoff is frozen (2026-12-01, frozen 2026-12-24) with purge/embargo; part of its validation period was already observed at freeze time, so it is not pristine. The prospective candidate leg is enrollment-registry based (schema v7): membership fixed before the 7d outcome elapses with first-seen/input provenance <= event+1d, rule+params+inputs hashed, backfill excluded, hash mismatch flagged/excluded, counts only below its bar. " + PROSPECTIVE_SURVIVORSHIP_CAVEAT,
+      "Temporal holdout cutoff is frozen (2026-12-01, frozen 2026-12-24) with purge/embargo; part of its validation period was already observed at freeze time, so it is not pristine. The prospective candidate leg is enrollment-registry based (schema v8): hash-chained membership fixed by event+2d with first-seen/input provenance <= event+1d, rule+params+inputs hashed, backfill/VLR-FAIL recorded excluded, outcome labels frozen with bounded-provenance (<= window-end+7d) input fingerprints in a second chain, any mismatch flagged/excluded, counts only below its bar. " + PROSPECTIVE_ANCHOR_NOTE + " " + PROSPECTIVE_SURVIVORSHIP_CAVEAT,
       "Chain-density asymmetry: sparse spike groups chain-then-thin while ordinary controls grid-sample, so episode counts are not directly comparable densities; estimand is onset outcome per non-overlapping episode in both cases.",
       "Hourly history caps at ~1000 candles/pool from the API; young pools cannot be excavated hourly.",
       `Raw-response retention is capped (newest ${MAX_RAW_RESPONSES} rows / ${MAX_RAW_FILES} files); rebuild-from-raw reproduces a subset once pruning rotates.`,

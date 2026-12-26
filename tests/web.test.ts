@@ -63,7 +63,7 @@ test("web: overview counts match the stored database exactly", async () => {
     assert.equal(o.survival, undefined, "pooled survival must not be served");
     const cells = o.survivalByTimeframeWindow as { timeframe: string; windowPeriods: number; survived: number; deadEnd: number; inconclusive: number; survivalRate: number }[];
     assert.deepEqual(cells.map((c) => [c.timeframe, c.windowPeriods, c.survived, c.deadEnd, c.survivalRate]),
-      [["day", 7, 1, 1, 0.5], ["day", 14, 1, 1, 0.5]]);
+      [["day", 7, 1, 1, null], ["day", 14, 1, 1, null]]); // tiny-n gated (F-A2)
     const recent = o.recentSignals as { id: number }[];
     assert.equal(recent.length, 2);
   } finally { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }

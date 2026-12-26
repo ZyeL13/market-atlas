@@ -115,7 +115,7 @@ test("migration 002: v1 data preserved, hourly signal coexists at a day boundary
     const db = openDb({ ...DEFAULT_CONFIG, dbPath });
     try {
       const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as unknown as { v: number };
-      assert.equal(version.v, 7); // v1.9 schema v7
+      assert.equal(version.v, 8); // v1.10 schema v8
       const daily = getSignalById(db, 5);
       assert.ok(daily, "existing signal preserved with its id");
       assert.equal(daily.timeframe, "day", "existing rows backfilled as daily");

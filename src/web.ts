@@ -10,7 +10,7 @@ import { buildCandidates } from "./matches.js";
 import { isStoredOutcomeStale } from "./evaluate.js";
 import { replaySignal } from "./replay.js";
 import { buildFieldReport } from "./report.js";
-import { populationStats, SELECTION_BIAS_NOTE, SPIKE_DETECTOR_NOTE, MECHANICAL_BIAS_NOTE } from "./stats.js";
+import { populationStats, gatePatternStats, SELECTION_BIAS_NOTE, SPIKE_DETECTOR_NOTE, MECHANICAL_BIAS_NOTE } from "./stats.js";
 import { rulerForEvaluationVersion } from "./config.js";
 import { LLM_MODEL_FALLBACK } from "./llm.js";
 
@@ -75,23 +75,25 @@ function overview(db: DatabaseSync, config: AtlasConfig) {
   // "50% over 2 samples". Each (timeframe, window) cell gets its own
   // patternStats; the ruler/version travel with the breakdown.
   const outcomeRows = db.prepare(
-    `SELECT s.timeframe AS timeframe, o.window_periods AS window_periods, o.outcome_label AS outcome_label
+    `SELECT s.timeframe AS timeframe, o.window_periods AS window_periods, o.outcome_label AS outcome_label, s.pool_id AS pool_id
      FROM outcomes o JOIN signals s ON s.id = o.signal_id
      WHERE o.evaluation_version = ?
      ORDER BY s.timeframe ASC, o.window_periods ASC`,
-  ).all(config.evaluationVersion) as unknown as { timeframe: string; window_periods: number; outcome_label: string }[];
-  const cells = new Map<string, { timeframe: string; windowPeriods: number; labels: OutcomeLabel[] }>();
+  ).all(config.evaluationVersion) as unknown as { timeframe: string; window_periods: number; outcome_label: string; pool_id: number }[];
+  const cells = new Map<string, { timeframe: string; windowPeriods: number; labels: OutcomeLabel[]; pools: Set<number> }>();
   for (const r of outcomeRows) {
     const key = `${r.timeframe}:${r.window_periods}`;
     let cell = cells.get(key);
-    if (!cell) { cell = { timeframe: r.timeframe, windowPeriods: r.window_periods, labels: [] }; cells.set(key, cell); }
+    if (!cell) { cell = { timeframe: r.timeframe, windowPeriods: r.window_periods, labels: [], pools: new Set() }; cells.set(key, cell); }
     cell.labels.push(r.outcome_label as OutcomeLabel);
+    if (r.outcome_label === "SURVIVED" || r.outcome_label === "DEAD_END") cell.pools.add(r.pool_id);
   }
   const survivalByTimeframeWindow = [...cells.values()].map((c) => ({
     timeframe: c.timeframe,
     windowPeriods: c.windowPeriods,
     windowLabel: `${c.windowPeriods}${c.timeframe === "hour" ? "h" : "d"}`,
-    ...patternStats(c.labels),
+    conclusivePools: c.pools.size,
+    ...gatePatternStats(patternStats(c.labels), c.pools.size),
   }));
   const recent = listSignals(db, 10).map((s) => {
     const pool = getPoolById(db, s.pool_id);

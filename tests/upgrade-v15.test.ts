@@ -119,8 +119,8 @@ test("v1.5 stats: null liquidity, off-grid, null pools, same-rules lift", () => 
     assert.equal(w7.nullBaseline.eligibleCandles, 79);
     // Same-rules: raising floor moves BOTH raw and null.
     const strict = timeframePopulationStats(db, { ...DEFAULT_CONFIG, survivalMinVolumeUsd: 100000 }, "day", now);
-    assert.equal(strict.windows[0].raw.survivalRate, 0);
-    assert.equal(strict.windows[0].nullBaseline.survivalRate, 0);
+    assert.equal(strict.windows[0].raw.survivalRate, null); assert.equal(strict.windows[0].raw.deadEnd, 1);
+    assert.equal(strict.windows[0].nullBaseline.survivalRate, null);
     assert.equal(strict.windows[0].liftPp, null, "insufficient lift not printed numerically (A-13)");
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

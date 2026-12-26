@@ -1,14 +1,14 @@
-# Test Report — Market Atlas v1.8.0 re-audit fix (v1.9.0)
+# Test Report — Market Atlas v1.9.0 re-audit fix (v1.10.0)
 
-Date: 2026-12-25 (WIB). Engine atlas-engine/1.7.0, eval atlas-eval/2.0.0, schema v7.
+Date: 2026-12-26 (WIB). Engine atlas-engine/1.7.0, eval atlas-eval/2.0.0, schema v8. Tests: 182/182 pass, 0 skipped (178 + 4 v1.10 auditor-trigger: post-event edit/delete/snapshot/arm/field/freeze tamper + forged row flagged, row-deletion chain break, late-backfill bound, deadline event+2d, VLR-FAIL recorded, JSON/web rate gating, true multiplicity, SMD/caliper LOWs).
 
 ## Result: 178 tests, 178 pass, 0 fail, 0 skipped, 0 todo
 
 New: AR(0.7) oracle (headline ~zero, matched-vs-ordinary manufactures lift, demoted/uninterpretable); auditor backfill trigger excluded (enrolled=0, counts only, survivorship caveat); genuine enrollment + cross-arm separation + edit hash-mismatch flagged + config cannot redefine; SMD pooled denominator / eligible-only caliper / cap disclosure; demo SIGPIPE helpers, --version/-v, future snapshot provenance, web per-cell survival, ack truncation.
 
-Live verification (2026-12-25 ~12:40 WIB): backup integrity ok; schema v7; `atlas prospective` enrolled=0/excluded=0 INSUFFICIENT counts-only; `atlas honesty` 27s, headline daily -3.8/+3.1pp, hourly -10.5/-7.2pp, matched demoted; `npm run demo` exit 0. Dist built before 13:18 WIB scan cron.
+Live verification (2026-12-26 ~14:48 WIB): backup `market-atlas-20261226T074845Z.db` integrity ok; schema v8; `atlas prospective` enrolled=0/excluded=1/frozen=0 INSUFFICIENT counts-only, chainHead exported; `atlas honesty` headline daily -2.8/+4.5pp, hourly -9.7/-7.5pp, matched demoted.
 
-Unverified: CLI `--llm` end-to-end real key; web visual rendering; shipped-raw rebuild not re-measured under v1.9.0; prospective bar unmet by design (enrolled=0). Not pushed.
+Unverified: CLI `--llm` end-to-end real key; web visual rendering; shipped-raw rebuild not re-measured under v1.10.0; prospective bar unmet by design (enrolled=0). Not pushed.
 
 # Test Report — Market Atlas statistical-validity round (v1.8.0)
 

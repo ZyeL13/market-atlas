@@ -22,7 +22,7 @@ import { populationStats, formatPopulationStats, honestyReport, formatHonestyRep
 import { backupDatabase } from "./backup.js";
 import type { DatabaseSync } from "node:sqlite";
 
-const VERSION = "market-atlas 1.9.0 (matched-vs-ordinary demoted non-headline sensitivity, prospective enrollment registry; headline vs price-moved spikes; spike-detector acknowledgement; engine 1.7.0, eval 2.0.0, schema v7)";
+const VERSION = "market-atlas 1.10.0 (prospective registry hash chain + frozen outcome labels, enrollment by event+2d; matched-vs-ordinary demoted; headline vs price-moved spikes; engine 1.7.0, eval 2.0.0, schema v8)";
 
 interface Flags { json: boolean; out?: string; limit?: number; pages?: number; replay: boolean; llm: boolean; port?: number; host?: string; timeframe?: Timeframe; force: boolean; allowRemote: boolean; all: boolean; retrospective: boolean; }
 

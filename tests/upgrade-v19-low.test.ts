@@ -108,7 +108,7 @@ test("v1.9 B-2: web overview survival is per timeframe+window, never pooled, rul
       const cells = o.survivalByTimeframeWindow as { timeframe: string; windowLabel: string; totalSamples: number; survivalRate: number }[];
       assert.deepEqual(
         cells.map((c) => [c.timeframe, c.windowLabel, c.totalSamples, c.survivalRate]).sort(),
-        [["day", "14d", 1, 0], ["day", "7d", 1, 1], ["hour", "24h", 1, 0], ["hour", "72h", 1, 1]]);
+        [["day", "14d", 1, null], ["day", "7d", 1, null], ["hour", "24h", 1, null], ["hour", "72h", 1, null]]); // tiny-n gated (F-A2)
       assert.deepEqual(o.survivalRuler, { evaluationVersion: "atlas-eval/2.0.0", ruler: "pre-event-baseline" });
       const sc = o.survivalConfig as { survivalMinVolumeUsd: number; evaluationVersion: string };
       assert.equal(sc.survivalMinVolumeUsd, 777, "floor text derives from config, not hardcoded $500");

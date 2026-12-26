@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG, rulerForEvaluationVersion, timeframeParams, type AtlasC
 import { parseTimeframe, PERIOD_SECONDS, type Timeframe } from "./timeframe.js";
 
 export type { Timeframe };
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** Migration 001 — full initial schema. Later versions append new migrations here. */
 const MIGRATION_001 = `
@@ -250,7 +250,39 @@ export interface ProspectiveEnrollmentRow {
   arm: "candidate" | "plainSpike"; rule_hash: string; params_json: string;
   input_hash: string; provenance_ts: number; enrolled_at: number;
   status: "enrolled" | "excluded"; flag_reason: string | null;
+  /** Schema v8 hash chain (null only on pre-v8 legacy rows, which readout
+   * flags/excludes as unchained — never silently trusted). */
+  prev_hash: string | null; row_hash: string | null;
 }
+export interface ProspectiveOutcomeFreezeRow {
+  id: number; enrollment_id: number; window_periods: number;
+  label: string; outcome_hash: string; recorded_at: number;
+  prev_hash: string; row_hash: string;
+}
+/** Migration 008 — prospective registry hash chain + outcome freezes
+ * (schema v8, v1.10.0; v1.9.0 re-audit H-2 residual): enrollment rows
+ * gain prev_hash/row_hash (append-only chain over every registry field)
+ * and outcome labels are frozen in prospective_outcome_freezes, itself
+ * hash-chained, with a fingerprint of the bounded outcome inputs.
+ * Canonical copy in migrations/008_prospective_chain_freeze.sql. */
+export const MIGRATION_008_COLUMNS = [
+  "ALTER TABLE prospective_enrollments ADD COLUMN prev_hash TEXT;",
+  "ALTER TABLE prospective_enrollments ADD COLUMN row_hash TEXT;",
+];
+export const MIGRATION_008 = `
+CREATE TABLE IF NOT EXISTS prospective_outcome_freezes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enrollment_id INTEGER NOT NULL REFERENCES prospective_enrollments(id),
+  window_periods INTEGER NOT NULL,
+  label TEXT NOT NULL CHECK (label IN ('SURVIVED','DEAD_END','INCONCLUSIVE')),
+  outcome_hash TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL,
+  prev_hash TEXT NOT NULL,
+  row_hash TEXT NOT NULL,
+  UNIQUE (enrollment_id, window_periods)
+);
+CREATE INDEX IF NOT EXISTS idx_prospective_freezes_enrollment ON prospective_outcome_freezes(enrollment_id);
+`;
 
 export interface PoolRow {
   id: number;
@@ -379,6 +411,13 @@ export function openDb(config: AtlasConfig, opts: { readOnly?: boolean } = {}): 
     db.exec("PRAGMA foreign_keys = ON;");
   }
   db.exec(MIGRATION_007);
+  const enrollmentCols = db.prepare("PRAGMA table_info(prospective_enrollments)").all() as unknown as { name: string }[];
+  for (const col of ["prev_hash", "row_hash"]) {
+    if (!enrollmentCols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE prospective_enrollments ADD COLUMN ${col} TEXT;`);
+    }
+  }
+  db.exec(MIGRATION_008);
   const row = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").get() as unknown as { version: number } | undefined;
   if (!row || row.version < SCHEMA_VERSION) {
     db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, utcNow());

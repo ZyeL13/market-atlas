@@ -333,8 +333,8 @@ test("v1.8 A-11/B-1: single baseline vintage, future ingested_at clamped, ruler 
       engine_version: DEFAULT_CONFIG.engineVersion, created_at: utcNow(),
     });
     const stats = timeframePopulationStats(db, DEFAULT_CONFIG, "day", T0 + 60 * DAY);
-    assert.equal(stats.windows[0].raw.survivalRate, 1, "raw uses recomputed baseline vintage");
-    assert.equal(stats.windows[0].groups.signal.episodes.survivalRate, 1, "group agrees with raw (one vintage)");
+    assert.equal(stats.windows[0].raw.survivalRate, null, "tiny-n gated"); assert.equal(stats.windows[0].raw.survived, 1, "raw uses recomputed baseline vintage");
+    assert.equal(stats.windows[0].groups.signal.episodes.survivalRate, null); assert.equal(stats.windows[0].groups.signal.episodes.survived, 1, "group agrees with raw (one vintage)");
     assert.match(stats.rules.baselineVintage, /single vintage/);
     // Future ingested_at: clamped at write, never final-observed.
     assert.ok(Date.parse(clampIngestedAt("2100-01-01T00:00:00Z")) <= Date.now() + 1000);
@@ -541,7 +541,7 @@ test("v1.8 B-4/B-5/C-3: leftover outcomes_new recovered, fingerprint ruler-scope
       });
       assert.equal(getOutcomes(migrated, 1).length, 2);
       const version = migrated.prepare("SELECT MAX(version) AS v FROM schema_version").get() as unknown as { v: number };
-      assert.equal(version.v, 7); // v1.9 schema v7 registry
+      assert.equal(version.v, 8); // v1.10 schema v8 registry
     } finally { migrated.close(); }
   } finally { rmSync(dir2, { recursive: true, force: true }); }
 });
